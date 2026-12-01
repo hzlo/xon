@@ -59,10 +59,8 @@ const errors = reactive({
   sshHost: "",
 });
 const nameInput = ref(null);
-const initialDraft = JSON.stringify(form);
 const mcpCommandId = props.initial.id;
 const openedVersion = props.mcpProjectId && mcpCommandVersion(props.mcpProjectId, mcpCommandId);
-const draftClean = computed(() => JSON.stringify(form) === initialDraft);
 const sameVersion = computed(() => !!openedVersion && mcpCommandVersion(props.mcpProjectId, mcpCommandId) === openedVersion);
 const mcpAllowed = computed(() => store.mcp.value.authorized.some(({ projectId, commandId }) =>
   projectId === props.mcpProjectId && commandId === mcpCommandId));
@@ -70,12 +68,12 @@ const mcpPending = ref(false);
 const mcpError = ref("");
 
 async function changeMcpPermission() {
-  if (!draftClean.value || !sameVersion.value || mcpPending.value) return;
+  if (!sameVersion.value || mcpPending.value) return;
   const allowed = !mcpAllowed.value;
   mcpPending.value = true;
   mcpError.value = "";
   try {
-    await setMcpCommandAllowed(props.mcpProjectId, mcpCommandId, allowed, openedVersion, () => draftClean.value);
+    await setMcpCommandAllowed(props.mcpProjectId, mcpCommandId, allowed, openedVersion);
   } catch (err) {
     mcpError.value = `${allowed ? '授权' : '撤销授权'}失败：${err?.message || err}`;
   } finally {
@@ -517,33 +515,22 @@ function submit() {
         </template>
 
         <div v-if="kind === 'command'" class="field">
-          <label class="checkbox-label">
-            <input type="checkbox" v-model="form.notifyOnError" aria-describedby="command-error-alert-hint" />
-            <span>错误时提醒</span>
-          </label>
-          <span id="command-error-alert-hint" class="field-hint">首次错误立即提醒；同一命令冷却 60 秒，期间的不同错误在冷却后汇总提醒。</span>
-        </div>
-
-        <div v-if="mcpProjectId" class="field" role="group" aria-label="命令 MCP 授权">
-          <label>命令 MCP 授权</label>
-          <span v-if="form.kindType === 'pipeline'" class="field-hint mcp-hint">容器构建命令不支持 MCP 授权。</span>
-          <template v-else>
-            <div class="mcp-row">
-              <span role="status">{{ !store.mcpReady.value ? '授权状态未就绪' : mcpAllowed ? '已授权' : '未授权' }}</span>
-              <button
-                type="button"
-                class="btn-secondary btn-sm"
-                aria-describedby="command-mcp-hint"
-                :disabled="!draftClean || !sameVersion || !store.mcpReady.value || store.mcpBusy.value"
-                @click="changeMcpPermission"
-              >{{ mcpPending ? '处理中…' : mcpAllowed ? '撤销 MCP 授权' : '允许 MCP 执行' }}</button>
-            </div>
-            <span id="command-mcp-hint" class="field-hint mcp-hint">
-              {{ !draftClean || !sameVersion
-                ? '请先保存有效配置，再重新打开编辑器管理授权。'
-                : '授权只适用于当前已保存的命令版本，并与项目配置分开保存。' }}
-            </span>
-          </template>
+          <div class="check-row">
+            <label class="checkbox-label">
+              <input type="checkbox" v-model="form.notifyOnError" />
+              <span>错误时提醒</span>
+            </label>
+            <label v-if="mcpProjectId && form.kindType !== 'pipeline'" class="checkbox-label">
+              <input
+                type="checkbox"
+                :checked="mcpAllowed"
+                :disabled="!sameVersion || !store.mcpReady.value || store.mcpBusy.value"
+                :title="!sameVersion ? '执行配置已修改，保存后重新打开编辑器再授权' : null"
+                @change="changeMcpPermission"
+              />
+              <span>允许 MCP 执行</span>
+            </label>
+          </div>
           <span v-if="mcpError" class="field-error" role="alert">{{ mcpError }}</span>
         </div>
 
@@ -635,31 +622,25 @@ function submit() {
   flex-wrap: wrap;
   gap: var(--space-lg);
 }
-.field-hint {
-  font-size: 0.8rem;
-  font-weight: normal;
-  color: var(--color-muted-foreground);
-  margin-left: 6px;
-}
-.mcp-row {
+.check-row {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-md);
-}
-.mcp-hint {
-  margin-left: 0;
+  flex-wrap: wrap;
+  gap: var(--space-md) var(--space-2xl);
 }
 .checkbox-label {
   display: inline-flex;
   align-items: center;
   gap: var(--space-sm);
-  font-size: 0.875rem;
+  font-size: 1rem;
   color: var(--color-foreground);
   cursor: pointer;
   user-select: none;
 }
 .checkbox-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
   cursor: pointer;
   accent-color: var(--color-accent);
 }

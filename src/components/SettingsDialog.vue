@@ -7,6 +7,7 @@ import { checkUpdate } from "../updater.js";
 import { initMcp, setMcpEnabled, store } from "../stores/app.js";
 import { ChevronDown, RefreshCw } from "lucide-vue-next";
 import FontPicker from "./FontPicker.vue";
+import McpGrantsDialog from "./McpGrantsDialog.vue";
 
 const props = defineProps({
   /** @type {import("api.js").AppSettings} */
@@ -16,6 +17,7 @@ const props = defineProps({
 const emit = defineEmits(["submit", "cancel", "show-update"]);
 
 const mcpError = ref("");
+const showGrants = ref(false);
 
 async function onToggleMcp() {
   mcpError.value = "";
@@ -251,15 +253,23 @@ function submit() {
               :disabled="store.mcpBusy.value"
               @click="initMcp"
             >重试</button>
-            <button
-              v-else
-              type="button"
-              class="btn-secondary btn-sm"
-              :disabled="!store.mcpReady.value || store.mcpBusy.value"
-              @click="onToggleMcp"
-            >{{ store.mcp.value.enabled ? '关闭 MCP' : '启用 MCP' }}</button>
+            <template v-else>
+              <div class="mcp-actions">
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  :disabled="!store.mcpReady.value || store.mcpBusy.value"
+                  @click="onToggleMcp"
+                >{{ store.mcp.value.enabled ? '关闭 MCP' : '启用 MCP' }}</button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  :disabled="!store.mcpReady.value || store.mcpBusy.value"
+                  @click="showGrants = true"
+                >授权管理</button>
+              </div>
+            </template>
           </div>
-          <span class="mcp-hint">默认关闭；仅允许 MCP 客户端执行已在命令编辑器中单独授权的命令。切换立即生效。</span>
           <span v-if="store.mcpStatusError.value" class="field-error" role="alert">读取 MCP 状态失败：{{ store.mcpStatusError.value }}</span>
           <span v-if="store.mcp.value.error" class="field-error" role="alert">{{ store.mcp.value.error }}</span>
           <span v-if="mcpError" class="field-error" role="alert">{{ mcpError }}</span>
@@ -294,6 +304,7 @@ function submit() {
       </form>
     </div>
   </div>
+  <McpGrantsDialog v-if="showGrants" @close="showGrants = false" />
 </template>
 
 <style scoped>
@@ -305,14 +316,14 @@ function submit() {
   font-size: 1.0769rem;
   font-weight: 600;
 }
-.mcp-hint {
-  color: var(--color-muted-foreground);
-  font-size: 0.8rem;
-}
 .field-row {
   display: flex;
   gap: var(--space-lg);
   align-items: flex-start;
+}
+.mcp-actions {
+  display: flex;
+  gap: var(--space-md);
 }
 .field-row .field {
   flex: 1;

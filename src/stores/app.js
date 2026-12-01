@@ -444,21 +444,59 @@ export function mcpCommandVersion(projectId, commandId) {
   const loc = locateById(projectId, commandId);
   if (!loc || ![undefined, "", "service", "task"].includes(loc.command.kind) ||
       loc.command.pipeline || !loc.command.cmd?.trim()) return null;
-  return JSON.stringify([loc.project.dir, loc.project.saveDir, loc.command]);
+  // 只取影响执行与授权指纹的字段;改名、错误提醒等编辑不应锁住 MCP 授权。
+  return JSON.stringify([
+    loc.project.dir,
+    loc.project.saveDir,
+    loc.command.cmd,
+    loc.command.stopCmd,
+    loc.command.shell,
+    loc.command.cwd,
+    loc.command.env ?? {},
+  ]);
 }
 
-export function setMcpCommandAllowed(projectId, commandId, allowed, version, isDraftClean) {
-  // 保存与授权共用队列；授权只作用于编辑器里看到且已落盘的版本。
+export function setMcpCommandAllowed(projectId, commandId, allowed, version) {
+  // 保存与授权共用队列;授权只作用于与指纹相关的已落盘执行配置。
   return updateMcpStatus(() => enqueueConfigOp(async () => {
     const assertCurrent = () => {
-      if (!version || !isDraftClean() || mcpCommandVersion(projectId, commandId) !== version) {
-        throw new Error("命令配置已修改，请保存后重新打开编辑器");
+      if (!version || mcpCommandVersion(projectId, commandId) !== version) {
+        throw new Error("命令执行配置已修改，请保存后重新打开编辑器");
       }
     };
     assertCurrent();
     await savePendingConfig();
     assertCurrent();
     await applyMcpChange(() => api.mcpSetCommandAllowed(projectId, commandId, allowed));
+  }));
+}
+
+/** 授权管理弹窗批量保存:与当前授权求差,只提交变化的命令 */
+export function applyMcpGrantChanges(desired) {
+  const want = new Map(desired.map(({ projectId, commandId }) =>
+    [`${projectId}/${commandId}`, { projectId, commandId }]));
+  const current = store.mcp.value.authorized ?? [];
+  const changes = [];
+  for (const entry of want.values()) {
+    if (!current.some(({ projectId, commandId }) =>
+      projectId === entry.projectId && commandId === entry.commandId)) {
+      changes.push({ ...entry, allowed: true });
+    }
+  }
+  for (const { projectId, commandId } of current) {
+    if (!want.has(`${projectId}/${commandId}`)) {
+      changes.push({ projectId, commandId, allowed: false });
+    }
+  }
+  if (changes.length === 0) return Promise.resolve();
+  return updateMcpStatus(() => enqueueConfigOp(async () => {
+    await savePendingConfig();
+    let last;
+    for (const change of changes) {
+      last = await applyMcpChange(() =>
+        api.mcpSetCommandAllowed(change.projectId, change.commandId, change.allowed));
+    }
+    return last;
   }));
 }
 
