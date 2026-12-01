@@ -125,12 +125,10 @@ impl LogHistory {
         let first = log.lines.front().map_or(log.next, |line| line.cursor);
         let mut remaining = MAX_PAGE_BYTES;
         let mut lines = Vec::new();
-        let mut truncated = false;
-        let next_cursor = if let Some(cursor) = cursor {
+        let (next_cursor, truncated) = if let Some(cursor) = cursor {
             if cursor > log.next {
                 return Err("日志游标超出当前运行的输出范围".into());
             }
-            truncated = cursor < first;
             let start = cursor.max(first);
             for line in log.lines.iter().skip((start - first) as usize).take(limit) {
                 if line.text.len() > remaining {
@@ -139,7 +137,7 @@ impl LogHistory {
                 remaining -= line.text.len();
                 lines.push(line.clone());
             }
-            lines.last().map_or(start, |line| line.cursor + 1)
+            (lines.last().map_or(start, |line| line.cursor + 1), cursor < first)
         } else {
             for line in log.lines.iter().rev().take(limit) {
                 if line.text.len() > remaining {
@@ -149,8 +147,7 @@ impl LogHistory {
                 lines.push(line.clone());
             }
             lines.reverse();
-            truncated = lines.first().is_some_and(|line| line.cursor > 0);
-            log.next
+            (log.next, lines.first().is_some_and(|line| line.cursor > 0))
         };
         Ok(LogPage {
             lines,
