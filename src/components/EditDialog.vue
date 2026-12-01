@@ -1,9 +1,9 @@
 <script setup>
 // 新建/编辑 项目与命令共用一个对话框;kind 决定渲染哪些字段。
-import { nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { FolderOpen } from "lucide-vue-next";
 import { pickFolder } from "../api.js";
-import { isTaskCommand } from "../stores/app.js";
+import { isTaskCommand, mcpCommandVersion, setMcpCommandAllowed, store } from "../stores/app.js";
 import { isPosixPath } from "../utils/pipeline.js";
 
 const props = defineProps({
@@ -13,6 +13,8 @@ const props = defineProps({
   initial: { type: Object, default: () => ({}) },
   /** 占位符等上下文,如项目目录 */
   defaults: { type: Object, default: () => ({}) },
+  /** 只有已存在的命令才提供授权入口 */
+  mcpProjectId: { type: String, default: "" },
 });
 const emit = defineEmits(["submit", "cancel"]);
 
@@ -29,6 +31,7 @@ const form = reactive({
   shell: props.initial.shell ?? "cmd",
   cwd: props.initial.cwd ?? "",
   kindType: props.initial.kind ?? (props.initial.cmd ? (isTaskCommand(props.initial) ? "task" : "service") : "service"),
+  notifyOnError: props.initial.notifyOnError === true,
   envText: Object.entries(props.initial.env ?? {})
     .map(([k, v]) => `${k}=${v}`)
     .join("\n"),
@@ -56,9 +59,32 @@ const errors = reactive({
   sshHost: "",
 });
 const nameInput = ref(null);
+const initialDraft = JSON.stringify(form);
+const mcpCommandId = props.initial.id;
+const openedVersion = props.mcpProjectId && mcpCommandVersion(props.mcpProjectId, mcpCommandId);
+const draftClean = computed(() => JSON.stringify(form) === initialDraft);
+const sameVersion = computed(() => !!openedVersion && mcpCommandVersion(props.mcpProjectId, mcpCommandId) === openedVersion);
+const mcpAllowed = computed(() => store.mcp.value.authorized.some(({ projectId, commandId }) =>
+  projectId === props.mcpProjectId && commandId === mcpCommandId));
+const mcpPending = ref(false);
+const mcpError = ref("");
+
+async function changeMcpPermission() {
+  if (!draftClean.value || !sameVersion.value || mcpPending.value) return;
+  const allowed = !mcpAllowed.value;
+  mcpPending.value = true;
+  mcpError.value = "";
+  try {
+    await setMcpCommandAllowed(props.mcpProjectId, mcpCommandId, allowed, openedVersion, () => draftClean.value);
+  } catch (err) {
+    mcpError.value = `${allowed ? '授权' : '撤销授权'}失败：${err?.message || err}`;
+  } finally {
+    mcpPending.value = false;
+  }
+}
 
 function onKeydown(e) {
-  if (e.key === "Escape") emit("cancel");
+  if (e.key === "Escape" && !mcpPending.value) emit("cancel");
 }
 onMounted(() => {
   window.addEventListener("keydown", onKeydown);
@@ -70,13 +96,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 async function browseDir(field) {
   try {
     const dir = await pickFolder();
-    if (dir) form[field] = dir;
+    if (dir && !mcpPending.value) form[field] = dir;
   } catch {
     /* 用户取消或环境不支持,保持原值 */
   }
 }
 
 function submit() {
+  if (mcpPending.value) return;
   errors.name = form.name.trim() ? "" : "名称必填";
   errors.cmd = "";
   errors.imageName = "";
@@ -125,6 +152,7 @@ function submit() {
       cwd: "",
       kind: "pipeline",
       autoStart: false,
+      notifyOnError: form.notifyOnError,
       env,
       pipeline: {
         repoDir: form.pipeRepoDir.trim(),
@@ -159,6 +187,7 @@ function submit() {
     shell: form.shell || "cmd",
     cwd: form.cwd.trim(),
     kind: form.kindType,
+    ...(props.kind === "command" ? { notifyOnError: form.notifyOnError } : {}),
     env,
   });
 }
@@ -170,6 +199,7 @@ function submit() {
       <h2 class="modal-title">{{ title }}</h2>
 
       <form @submit.prevent="submit">
+        <fieldset class="editor-fields" :disabled="mcpPending">
         <div class="field">
           <label :for="`${kind}-name`">名称</label>
           <input
@@ -486,9 +516,42 @@ function submit() {
           </div>
         </template>
 
+        <div v-if="kind === 'command'" class="field">
+          <label class="checkbox-label">
+            <input type="checkbox" v-model="form.notifyOnError" aria-describedby="command-error-alert-hint" />
+            <span>错误时提醒</span>
+          </label>
+          <span id="command-error-alert-hint" class="field-hint">首次错误立即提醒；同一命令冷却 60 秒，期间的不同错误在冷却后汇总提醒。</span>
+        </div>
+
+        <div v-if="mcpProjectId" class="field" role="group" aria-label="命令 MCP 授权">
+          <label>命令 MCP 授权</label>
+          <span v-if="form.kindType === 'pipeline'" class="field-hint mcp-hint">容器构建命令不支持 MCP 授权。</span>
+          <template v-else>
+            <div class="mcp-row">
+              <span role="status">{{ !store.mcpReady.value ? '授权状态未就绪' : mcpAllowed ? '已授权' : '未授权' }}</span>
+              <button
+                type="button"
+                class="btn-secondary btn-sm"
+                aria-describedby="command-mcp-hint"
+                :disabled="!draftClean || !sameVersion || !store.mcpReady.value || store.mcpBusy.value"
+                @click="changeMcpPermission"
+              >{{ mcpPending ? '处理中…' : mcpAllowed ? '撤销 MCP 授权' : '允许 MCP 执行' }}</button>
+            </div>
+            <span id="command-mcp-hint" class="field-hint mcp-hint">
+              {{ !draftClean || !sameVersion
+                ? '请先保存有效配置，再重新打开编辑器管理授权。'
+                : '授权只适用于当前已保存的命令版本，并与项目配置分开保存。' }}
+            </span>
+          </template>
+          <span v-if="mcpError" class="field-error" role="alert">{{ mcpError }}</span>
+        </div>
+
+        </fieldset>
+
         <div class="modal-actions">
-          <button type="button" class="btn-secondary" @click="emit('cancel')">取消</button>
-          <button type="submit" class="btn-primary">保存</button>
+          <button type="button" class="btn-secondary" :disabled="mcpPending" @click="emit('cancel')">取消</button>
+          <button type="submit" class="btn-primary" :disabled="mcpPending">保存</button>
         </div>
       </form>
     </div>
@@ -503,6 +566,12 @@ function submit() {
   margin: 0 0 var(--space-xl);
   font-size: 1.0769rem;
   font-weight: 600;
+}
+.editor-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .modal-actions {
   display: flex;
@@ -571,6 +640,15 @@ function submit() {
   font-weight: normal;
   color: var(--color-muted-foreground);
   margin-left: 6px;
+}
+.mcp-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-md);
+}
+.mcp-hint {
+  margin-left: 0;
 }
 .checkbox-label {
   display: inline-flex;

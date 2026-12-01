@@ -91,7 +91,39 @@ npm run tauri build
 ```
 编译产物位于：
 - NSIS 现代化安装包：`src-tauri/target/release/bundle/nsis/Xon_0.1.0_x64-setup.exe`
-- 独立单文件运行程序：`src-tauri/target/release/xon.exe`
+- XON 主程序：`src-tauri/target/release/xon.exe`
+- Windows MCP 桥接程序：`src-tauri/target/release/xon-mcp.exe`
+
+---
+
+## Windows MCP
+
+1. 使用支持 MCP 的 Windows 版 XON。使用便携版时，将 `xon.exe` 和 `xon-mcp.exe` 解压到同一目录。
+2. 启动 `xon.exe` 并保持运行，窗口收起到系统托盘也可以。MCP 默认关闭；先在 XON 设置中开启 MCP，再编辑已有的本地命令，逐条授予 MCP 权限。
+3. 在支持 `mcpServers` 的 MCP 客户端中添加以下 stdio 配置。将 `command` 替换为你实际安装或解压出的 `xon-mcp.exe` 的绝对路径，JSON 中的反斜杠须写作 `\\`。
+
+```json
+{
+  "mcpServers": {
+    "xon": {
+      "command": "C:\\Tools\\XON\\xon-mcp.exe",
+      "args": []
+    }
+  }
+}
+```
+
+客户端通过 stdio 与 `xon-mcp.exe` 通信，桥接程序通过仅当前 Windows 用户可访问的本机命名管道连接 XON。没有 HTTP 接口，桥也不读取或修改 `data.json`。MCP 只认已保存的配置；在 XON 里修改实际执行内容后，需要重新授权。
+
+| 工具 | 用途 |
+| :--- | :--- |
+| `list_projects` | 列出可通过 MCP 使用的项目和命令，获取项目及命令 ID。 |
+| `list_running` | 列出运行实例，获取 `runId`。 |
+| `start` | 传入 `projectId` 和 `commandId`，启动已授权的本地命令。 |
+| `stop` | 传入 `runId`，停止对应的运行实例。 |
+| `get_logs` | 传入 `runId` 读取最近日志；下次把返回的 `nextCursor` 作为 `cursor` 继续读取。日志只在 XON 内存中短期保留。 |
+
+首版仅提供以上五项工具，不支持 pipeline、重启或写入配置。
 
 ---
 
@@ -118,7 +150,9 @@ npm run tauri build
 3. **自动发布**：GitHub Actions 将自动执行云端编译，并在 [Releases](https://github.com/hzlo/xon/releases) 页面自动生成：
    - 📦 `Xon_x.x.x_x64-setup.exe`（NSIS 智能安装引导）
    - 📦 `Xon_x.x.x_x64_en-US.msi`（MSI 企业级分发包）
-   - 📦 `xon-portable-windows-x64.zip`（单文件解压即用绿色便携版）
+   - 📦 `xon-portable-windows-x64.zip`（包含 `xon.exe` 和 `xon-mcp.exe` 的免安装便携版）
+
+Windows 安装包由 Tauri CLI 2.12 按 Cargo 的多 `bin` 列表打包，`xon.exe` 仍是主程序，`xon-mcp.exe` 作为辅助程序随安装包分发。发布顺序不变：先由 Tauri Action 创建 Release 并上传安装包，再检查两个 EXE、生成并上传便携 ZIP。若缺少任一 EXE，ZIP 步骤会失败，但不会撤回已发布的 Release。
 
 ---
 

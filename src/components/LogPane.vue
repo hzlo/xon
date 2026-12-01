@@ -19,7 +19,6 @@ import { openBrowserUrl, openDirInExplorer } from "../api.js";
 import ContextMenu from "./ContextMenu.vue";
 import {
   clearLog,
-  commandKey,
   effectiveSaveDir,
   formatDuration,
   formatTime,
@@ -27,9 +26,10 @@ import {
   notify,
   restartCommand,
   runningOf,
+  selectCommand,
   selectFirstCommand,
   startCommand,
-  stopPid,
+  stopRun,
   store,
 } from "../stores/app.js";
 import { parseAnsiLine } from "../utils/ansi.js";
@@ -41,10 +41,9 @@ onMounted(() => {
 });
 
 const sel = computed(() => locateCommand(store.selectedKey.value));
-const selKey = computed(() =>
-  sel.value ? commandKey(sel.value.project.id, sel.value.command.id) : null,
-);
-const proc = computed(() => (selKey.value ? runningOf(selKey.value) : null));
+const selKey = computed(() => store.selectedKey.value);
+const activeRun = computed(() => store.selectedRun.value);
+const proc = computed(() => store.running.get(activeRun.value?.runId) ?? null);
 const lines = computed(() => store.selectedLines.value);
 const selSaveDir = computed(() =>
   sel.value ? effectiveSaveDir(sel.value.project, sel.value.command) : "",
@@ -278,17 +277,17 @@ function ansiOf(line) {
 const openTabs = ref([]);
 
 watch(
-  () => store.selectedKey.value,
-  (key) => {
+  () => [selKey.value, activeRun.value?.commandName],
+  ([key, runName]) => {
     if (!key) return;
     const found = locateCommand(key);
-    if (!found) return;
+    if (!found && !runName) return;
     const exists = openTabs.value.find((t) => t.key === key);
     if (!exists) {
       openTabs.value.push({
         key,
-        name: found.command.name,
-        cmd: found.command.cmd,
+        name: found?.command.name ?? runName,
+        cmd: found?.command.cmd ?? "",
       });
     }
   },
@@ -296,7 +295,7 @@ watch(
 );
 
 function selectTab(key) {
-  store.selectedKey.value = key;
+  selectCommand(key);
 }
 
 function closeTab(key, e) {
@@ -306,8 +305,9 @@ function closeTab(key, e) {
     openTabs.value.splice(idx, 1);
     if (store.selectedKey.value === key) {
       if (openTabs.value.length > 0) {
-        store.selectedKey.value = openTabs.value[Math.max(0, idx - 1)].key;
+        selectCommand(openTabs.value[Math.max(0, idx - 1)].key);
       } else {
+        selectCommand(null);
         selectFirstCommand();
       }
     }
@@ -364,7 +364,7 @@ const status = computed(() => {
   return { state: "stopped", label: "已停止" };
 });
 
-const pid = computed(() => proc.value?.pid ?? (selKey.value ? store.lastPidByCommand.get(selKey.value) ?? null : null));
+const pid = computed(() => activeRun.value?.pid ?? null);
 
 const uptime = computed(() => {
   if (proc.value) return formatDuration(store.now.value - proc.value.startedAtMs);
@@ -391,7 +391,7 @@ function jumpToBottom() {
 }
 
 watch(
-  () => [store.selectedKey.value, filteredLines.value?.length ?? 0],
+  () => [selKey.value, activeRun.value?.runId, filteredLines.value?.length ?? 0],
   async () => {
     if (paused.value) return;
     await nextTick();
@@ -420,16 +420,16 @@ function streamClass(stream) {
 }
 
 function onStop() {
-  if (proc.value) stopPid(proc.value.pid);
+  if (proc.value) stopRun(proc.value.runId);
 }
 function onStart() {
   if (sel.value) startCommand(sel.value.project, sel.value.command);
 }
 function onRestart() {
-  if (sel.value) restartCommand(sel.value.project, sel.value.command);
+  if (sel.value) restartCommand(sel.value.project, sel.value.command, proc.value?.runId);
 }
 function onClear() {
-  if (pid.value != null) clearLog(pid.value);
+  clearLog(activeRun.value?.runId);
 }
 
 // ---- 右键上下文菜单 (Context Menu) ----
@@ -543,7 +543,7 @@ function onLogContextMenu(e) {
       </div>
 
       <!-- 右侧快速控制项 -->
-      <div v-if="sel" class="tab-controls">
+      <div v-if="sel || activeRun" class="tab-controls">
         <div class="log-search-wrap">
           <Search class="search-mini-icon" />
           <input
@@ -566,6 +566,7 @@ function onLogContextMenu(e) {
         <span class="ctrl-sep"></span>
 
         <button
+          v-if="sel"
           class="btn-ghost icon-btn"
           :title="proc ? '重启' : '启动'"
           @click="proc ? onRestart() : onStart()"
@@ -611,7 +612,7 @@ function onLogContextMenu(e) {
     <!-- 日志流主体 -->
     <div class="log-body" @contextmenu.prevent="onLogContextMenu">
       <div
-        v-if="sel"
+        v-if="sel || activeRun"
         ref="bodyRef"
         class="log-viewer"
         @scroll="onScroll"
@@ -679,7 +680,7 @@ function onLogContextMenu(e) {
         <p class="hint">从左侧点击一条命令查看实时终端日志</p>
       </div>
 
-      <div v-if="sel && paused && lines && lines.length > 0" class="resume-row">
+      <div v-if="(sel || activeRun) && paused && lines && lines.length > 0" class="resume-row">
         <button class="btn-secondary resume-chip" @click="resumeAutoScroll">
           自动滚动已暂停 — 点击恢复
         </button>
@@ -687,11 +688,11 @@ function onLogContextMenu(e) {
     </div>
 
     <!-- 底部微型状态栏 (Mini Statusbar) -->
-    <footer v-if="sel" class="log-footer">
+    <footer v-if="sel || activeRun" class="log-footer">
       <div class="footer-left">
         <span class="footer-dot" :class="status.state"></span>
-        <span class="footer-item name-item">{{ sel.command.name }}</span>
-        <span v-if="portOf(sel.command.cmd)" class="footer-item port-item">{{ portOf(sel.command.cmd) }}</span>
+        <span class="footer-item name-item">{{ sel?.command.name ?? activeRun?.commandName }}</span>
+        <span v-if="portOf(sel?.command.cmd)" class="footer-item port-item">{{ portOf(sel?.command.cmd) }}</span>
         <span class="footer-sep">·</span>
         <span class="footer-item">PID {{ pid ?? "—" }}</span>
         <span class="footer-sep">·</span>

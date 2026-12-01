@@ -16,15 +16,20 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 /** @typedef {{id: string, name: string, collapsed?: boolean, groups?: Group[], projects: Project[]}} Group */
 /** @typedef {{id: string, name: string, dir: string, saveDir?: string, sshHost?: string, gitTunnel?: string, remoteSaveDir?: string, remotePublicUrl?: string, collapsed?: boolean, commands: CommandSpec[]}} Project */
 /** @typedef {{repoDir?: string, gitUrl?: string, gitBranch?: string, imageName: string, imageTag?: string, dockerfilePath: string, buildContext?: string, gitPull?: boolean, exportTar?: boolean, sshHost?: string, gitTunnel?: string, remoteSaveDir?: string, remotePublicUrl?: string, pruneAfterBuild?: boolean}} PipelineSpec */
-/** @typedef {{id: string, name: string, cmd: string, stopCmd?: string, shell?: 'cmd'|'powershell', cwd?: string, env?: Record<string, string>, kind?: 'service'|'task'|'pipeline', pipeline?: PipelineSpec}} CommandSpec */
+/** @typedef {{id: string, name: string, cmd: string, stopCmd?: string, shell?: 'cmd'|'powershell', cwd?: string, env?: Record<string, string>, kind?: 'service'|'task'|'pipeline', notifyOnError?: boolean, pipeline?: PipelineSpec}} CommandSpec */
 /** @typedef {{id: string, name: string, items: ScenarioItem[]}} Scenario */
 /** @typedef {{projectId: string, commandId: string, delaySeconds?: number}} ScenarioItem */
 /** @typedef {{theme: 'dark'|'light', accent: string, uiFont: string, logFont: string, logFontSize: number, uiFontSize: number, closeAction: 'minimize'|'exit'}} AppSettings */
-/** @typedef {{pid: number, projectId: string, commandId: string, commandName: string, startedAtMs: number}} RunningInfo */
-/** @typedef {{pid: number, projectId: string, commandId: string, commandName: string, cmd: string, stopCmd?: string, shell?: string, cwd: string, env: Record<string, string>}} StartRequest */
-/** @typedef {{pid: number, startedAtMs: number}} StartInfo */
-/** @typedef {{pid: number, stream: 'out'|'err', ts: number, lines: string[]}} LogChunk */
-/** @typedef {{pid: number, code: number|null, durationMs: number}} ProcExit */
+/** @typedef {{pid: number, runId: string, projectId: string, commandId: string, commandName: string, startedAtMs: number}} RunningInfo */
+/** @typedef {{projectId: string, commandId: string, commandName: string, cmd: string, stopCmd?: string, shell?: string, cwd: string, env: Record<string, string>, notifyOnError?: boolean}} StartRequest */
+/** @typedef {{pid: number, runId: string, startedAtMs: number}} StartInfo */
+/** @typedef {{pid: number, runId: string, stream: 'out'|'err', ts: number, lines: string[]}} LogChunk */
+/** @typedef {{pid: number, runId: string, code: number|null, durationMs: number}} ProcExit */
+/**
+ * 命令级错误提醒(前端无需关联运行会话)。count 首次为 1，汇总时为待报告的不同错误数。
+ * @typedef {{runId: string, commandName: string, count: number, summary: string}} ProcErrorAlert
+ */
+/** @typedef {{enabled: boolean, listening: boolean, error?: string, authorized: {projectId: string, commandId: string}[]}} McpStatus */
 
 /**
  * 读取 %LOCALAPPDATA%\xon\data.json;不存在时返回 { version: 1, groups: [] }。
@@ -52,13 +57,9 @@ export function startProcess(req) {
   return impl.startProcess(req);
 }
 
-/**
- * `taskkill /PID <pid> /T /F` 回收整棵进程树(M1 过渡方案)。
- * @param {number} pid
- * @returns {Promise<boolean>} true = 已下发停止;false = 进程不在运行表中
- */
-export function stopProcess(pid) {
-  return impl.stopProcess(pid);
+/** 按运行 ID 停止整棵进程树；false 表示该运行已不在运行表中。 */
+export function stopProcess(runId) {
+  return impl.stopProcess(runId);
 }
 
 /**
@@ -168,13 +169,45 @@ export function onProcExit(cb) {
   return impl.onProcExit(cb);
 }
 
+/**
+ * 订阅命令级错误提醒；首次提醒和冷却汇总由后端生成。
+ * @param {(alert: ProcErrorAlert) => void} cb
+ * @returns {Promise<() => void>} unlisten
+ */
+export function onProcErrorAlert(cb) {
+  return impl.onProcErrorAlert(cb);
+}
+
+/** @param {(info: RunningInfo) => void} cb */
+export function onProcStarted(cb) {
+  return impl.onProcStarted(cb);
+}
+
+/** @returns {Promise<McpStatus>} */
+export function mcpStatus() {
+  return impl.mcpStatus();
+}
+
+export function mcpSetEnabled(enabled) {
+  return impl.mcpSetEnabled(enabled);
+}
+
+export function mcpSetCommandAllowed(projectId, commandId, allowed) {
+  return impl.mcpSetCommandAllowed(projectId, commandId, allowed);
+}
+
+/** @param {(status: McpStatus) => void} cb */
+export function onMcpStatus(cb) {
+  return impl.onMcpStatus(cb);
+}
+
 // ---------------------------------------------------------------- Tauri 实现
 
 const tauriImpl = {
   loadConfig: () => invoke("load_config"),
   saveConfig: (config) => invoke("save_config", { config }),
   startProcess: (req) => invoke("start_process", { req }),
-  stopProcess: (pid) => invoke("stop_process", { pid }),
+  stopProcess: (runId) => invoke("stop_process", { runId }),
   sendInput: (pid, text) => invoke("send_input", { pid, text }),
   stopAllProcesses: () => invoke("stop_all_processes"),
   listRunning: () => invoke("list_running"),
@@ -209,17 +242,29 @@ const tauriImpl = {
     }
   },
   listFonts: () => invoke("list_fonts"),
+  onProcStarted: (cb) => listen("proc:started", (e) => cb(e.payload)),
   onProcLog: (cb) => listen("proc:log", (e) => cb(e.payload)),
   onProcExit: (cb) => listen("proc:exit", (e) => cb(e.payload)),
+  onProcErrorAlert: (cb) => listen("proc:error-alert", (e) => cb(e.payload)),
+  mcpStatus: () => invoke("mcp_status"),
+  mcpSetEnabled: (enabled) => invoke("mcp_set_enabled", { enabled }),
+  mcpSetCommandAllowed: (projectId, commandId, allowed) =>
+    invoke("mcp_set_command_allowed", { projectId, commandId, allowed }),
+  onMcpStatus: (cb) => listen("mcp:status", (e) => cb(e.payload)),
 };
 
 // ---------------------------------------------------------------- 浏览器 mock
 
 function createMockImpl() {
-  const emitLogSubs = [];
-  const emitExitSubs = [];
-  const running = new Map(); // pid -> { req, startedAtMs, timer }
+  const startedSubs = new Set();
+  const logSubs = new Set();
+  const exitSubs = new Set();
+  const mcpStatusSubs = new Set();
+  const running = new Map(); // runId -> { info, timer }
   let nextPid = 48120;
+  let nextRunId = 1;
+  let mcpEnabled = false;
+  const authorized = new Map();
 
   /** @type {AppConfig} */
   let config = {
@@ -264,33 +309,66 @@ function createMockImpl() {
     },
   };
 
-  function emitLog(chunk) {
-    emitLogSubs.forEach((cb) => cb(chunk));
-  }
-  function emitExit(exit) {
-    emitExitSubs.forEach((cb) => cb(exit));
+  function subscribe(subs, cb) {
+    subs.add(cb);
+    return () => subs.delete(cb);
   }
 
-  function simulate(req, pid) {
+  function findCommand(projectId, commandId) {
+    const project = (config.projects ?? []).find((p) => p.id === projectId);
+    const command = project?.commands?.find((c) => c.id === commandId);
+    return command ? { project, command } : null;
+  }
+
+  function commandVersion(projectId, commandId) {
+    const found = findCommand(projectId, commandId);
+    if (!found) return null;
+    const { project, command } = found;
+    const { cmd, stopCmd = "", shell, cwd, kind = "", pipeline } = command;
+    if (!["", "service", "task"].includes(kind) || pipeline || !cmd?.trim()) return null;
+    const env = { ...(command.env ?? {}) };
+    if (project.saveDir && !("XON_SAVE_DIR" in env)) env.XON_SAVE_DIR = project.saveDir;
+    const entries = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (new Set(entries.map(([key]) => key.toUpperCase())).size !== entries.length) return null;
+    return JSON.stringify([cmd, stopCmd, shell?.toLowerCase() === "powershell" ? "powershell" : "cmd",
+      cwd || project.dir || "", entries]);
+  }
+
+  function mcpStatus() {
+    return {
+      enabled: mcpEnabled,
+      listening: mcpEnabled,
+      authorized: [...authorized.values()].map(({ projectId, commandId }) => ({ projectId, commandId })),
+    };
+  }
+
+  function emitMcpStatus() {
+    const status = mcpStatus();
+    mcpStatusSubs.forEach((cb) => cb(status));
+    return status;
+  }
+
+  function simulate(req, { pid, runId }) {
     let n = 0;
     const total = 12 + Math.floor(Math.random() * 8);
     const timer = setInterval(() => {
-      const entry = running.get(pid);
-      if (!entry) return;
+      if (!running.has(runId)) return;
       n += 1;
       if (n % 3 === 0) {
-        emitLog({ pid, stream: "err", ts: Date.now(), lines: [`[stderr] mock 警告行 ${n}/${total}`] });
+        logSubs.forEach((cb) => cb({ pid, runId, stream: "err", ts: Date.now(), lines: [`[stderr] mock 警告行 ${n}/${total}`] }));
       }
-      emitLog({
+      const chunk = {
         pid,
+        runId,
         stream: "out",
         ts: Date.now(),
         lines: [`${new Date().toLocaleTimeString("zh-CN", { hour12: false })}  [mock] ${req.cmd} 输出行 ${n}/${total}`],
-      });
+      };
+      logSubs.forEach((cb) => cb(chunk));
       if (n >= total) {
         clearInterval(timer);
-        running.delete(pid);
-        emitExit({ pid, code: 0, durationMs: n * 300 });
+        running.delete(runId);
+        exitSubs.forEach((cb) => cb({ pid, runId, code: 0, durationMs: n * 300 }));
       }
     }, 300);
     return timer;
@@ -302,35 +380,63 @@ function createMockImpl() {
     },
     async saveConfig(next) {
       config = JSON.parse(JSON.stringify(next));
+      let revoked = false;
+      for (const [key, { projectId, commandId, version }] of authorized) {
+        if (commandVersion(projectId, commandId) !== version) {
+          authorized.delete(key);
+          revoked = true;
+        }
+      }
+      if (revoked) emitMcpStatus();
     },
     async startProcess(req) {
+      const { projectId, commandId, commandName } = req;
+      if ([...running.values()].some(({ info }) => info.projectId === projectId && info.commandId === commandId)) {
+        throw new Error("该命令已在运行");
+      }
       const pid = nextPid++;
+      const runId = `mock-${nextRunId++}`;
       const startedAtMs = Date.now();
-      running.set(pid, { req, startedAtMs, timer: simulate(req, pid) });
-      return { pid, startedAtMs };
+      const info = { pid, runId, projectId, commandId, commandName, startedAtMs };
+      running.set(runId, { info, timer: simulate(req, info) });
+      startedSubs.forEach((cb) => cb(info));
+      return { pid, runId, startedAtMs };
     },
-    async stopProcess(pid) {
-      const entry = running.get(pid);
+    async stopProcess(runId) {
+      const entry = running.get(runId);
       if (!entry) return false;
       clearInterval(entry.timer);
-      running.delete(pid);
-      emitExit({ pid, code: 1, durationMs: Date.now() - entry.startedAtMs });
+      running.delete(runId);
+      const { pid, startedAtMs } = entry.info;
+      exitSubs.forEach((cb) => cb({ pid, runId, code: 1, durationMs: Date.now() - startedAtMs }));
       return true;
     },
     async sendInput(pid, text) {
       console.log(`[mock] sendInput to pid ${pid}:`, text);
     },
     async stopAllProcesses() {
-      for (const pid of [...running.keys()]) await this.stopProcess(pid);
+      for (const runId of [...running.keys()]) await this.stopProcess(runId);
     },
     async listRunning() {
-      return [...running.entries()].map(([pid, e]) => ({
-        pid,
-        projectId: e.req.projectId,
-        commandId: e.req.commandId,
-        commandName: e.req.commandName,
-        startedAtMs: e.startedAtMs,
-      }));
+      return [...running.values()].map(({ info }) => info);
+    },
+    async mcpStatus() {
+      return mcpStatus();
+    },
+    async mcpSetEnabled(enabled) {
+      mcpEnabled = enabled;
+      return emitMcpStatus();
+    },
+    async mcpSetCommandAllowed(projectId, commandId, allowed) {
+      const key = JSON.stringify([projectId, commandId]);
+      if (allowed) {
+        const version = commandVersion(projectId, commandId);
+        if (version == null) throw new Error("仅可授权已保存的非流水线命令");
+        authorized.set(key, { projectId, commandId, version });
+      } else {
+        authorized.delete(key);
+      }
+      return emitMcpStatus();
     },
     async exportConfig(path, cfg) {
       window.alert(`[mock] 已导出到 ${path}(${cfg.groups.length} 个分组)`);
@@ -361,13 +467,24 @@ function createMockImpl() {
     async openBrowserUrl(url) {
       window.open(url, "_blank");
     },
+    async onProcStarted(cb) {
+      return subscribe(startedSubs, cb);
+    },
     async onProcLog(cb) {
-      emitLogSubs.push(cb);
-      return () => emitLogSubs.splice(emitLogSubs.indexOf(cb), 1);
+      return subscribe(logSubs, cb);
     },
     async onProcExit(cb) {
-      emitExitSubs.push(cb);
-      return () => emitExitSubs.splice(emitExitSubs.indexOf(cb), 1);
+      return subscribe(exitSubs, cb);
+    },
+    async onMcpStatus(cb) {
+      return subscribe(mcpStatusSubs, cb);
+    },
+    async onProcErrorAlert(cb) {
+      // 浏览器预览可显式派发同名 CustomEvent 验证提醒；随机模拟日志不会触发它。
+      const target = globalThis.window;
+      const handler = (e) => cb(e.detail);
+      target?.addEventListener("proc:error-alert", handler);
+      return () => target?.removeEventListener("proc:error-alert", handler);
     },
   };
 }

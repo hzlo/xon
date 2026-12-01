@@ -37,9 +37,10 @@ import {
   reorderProjects,
   restartCommand,
   runningOf,
+  selectCommand,
   startCommand,
   startProject,
-  stopPid,
+  stopRun,
   stopProject,
   store,
 } from "../stores/app.js";
@@ -73,7 +74,7 @@ function isSelected(command) {
 }
 
 function select(command) {
-  store.selectedKey.value = keyOf(command);
+  selectCommand(keyOf(command));
 }
 
 function portNumberOf(cmd) {
@@ -180,7 +181,7 @@ async function onDelete() {
       danger: true,
     })
   ) {
-    if (props.project.commands.some((c) => isSelected(c))) store.selectedKey.value = null;
+    if (props.project.commands.some((c) => isSelected(c))) selectCommand(null);
     removeProject(props.project);
   }
 }
@@ -298,8 +299,8 @@ function onProjectMoreClick(e) {
 }
 
 function openCmdMenu(e, command) {
-  const key = keyOf(command);
-  const isRunning = runningOf(key) != null;
+  const runId = runningOf(keyOf(command))?.runId;
+  const isRunning = runId != null;
   const port = portNumberOf(command.cmd);
   const saveDir = effectiveSaveDir(props.project, command);
   const isOpenableSave = saveDir && !saveDir.startsWith("/") && !saveDir.startsWith("~");
@@ -310,7 +311,7 @@ function openCmdMenu(e, command) {
           label: "停止",
           icon: Square,
           danger: true,
-          action: () => stopPid(runningOf(key).pid),
+          action: () => stopRun(runId),
         }
       : {
           label: "启动",
@@ -322,7 +323,7 @@ function openCmdMenu(e, command) {
           {
             label: "重启",
             icon: RotateCw,
-            action: () => restartCommand(props.project, command),
+            action: () => restartCommand(props.project, command, runId),
           },
         ]
       : []),
@@ -571,7 +572,7 @@ function onCmdDrop(e, targetCommand) {
             <button
               class="btn-ghost icon-btn is-danger"
               title="停止"
-              @click.stop="stopPid(runningOf(keyOf(command)).pid)"
+              @click.stop="stopRun(runningOf(keyOf(command))?.runId)"
             >
               <Square />
             </button>

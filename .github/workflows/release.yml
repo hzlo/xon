@@ -54,6 +54,7 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
+      # Tauri CLI 2.12 默认构建并收录 Cargo 的多个 bin；xon 是主程序，xon-mcp 是辅助程序。
       - name: 构建并创建 GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -68,7 +69,15 @@ jobs:
       - name: 打包免安装便携版 (Portable ZIP)
         shell: pwsh
         run: |
-          Compress-Archive -Path "src-tauri/target/release/xon.exe" -DestinationPath "xon-portable-windows-x64.zip" -Force
+          $executables = @(
+            'src-tauri/target/release/xon.exe'
+            'src-tauri/target/release/xon-mcp.exe'
+          )
+          $missingExecutables = @($executables | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          if ($missingExecutables.Count -gt 0) {
+            throw "缺少便携版可执行文件: $($missingExecutables -join ', ')"
+          }
+          Compress-Archive -LiteralPath $executables -DestinationPath "xon-portable-windows-x64.zip" -Force
           gh release upload ${{ steps.version.outputs.tag }} xon-portable-windows-x64.zip --clobber
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

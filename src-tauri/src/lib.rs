@@ -15,17 +15,25 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command as StdCommand,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}, Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod error_alert;
+mod mcp_control;
+mod mcp_logs;
+mod mcp_pipe;
+mod mcp_wire;
+
 use encoding_rs::{CoderResult, Decoder, GBK, UTF_8};
+use error_alert::{ErrorAlert, ErrorAlerts};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State,
 };
+use tauri_plugin_notification::NotificationExt;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, Command},
@@ -270,6 +278,8 @@ pub struct CommandSpec {
     pub cwd: String,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub notify_on_error: bool,
     /// "service" | "task" | "pipeline";空 = 由前端按名称/命令推断
     #[serde(default)]
     pub kind: String,
@@ -294,12 +304,15 @@ pub struct StartRequest {
     pub cwd: String,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub notify_on_error: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartInfo {
     pub pid: u32,
+    pub run_id: String,
     pub started_at_ms: u64,
 }
 
@@ -307,6 +320,7 @@ pub struct StartInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RunningInfo {
     pub pid: u32,
+    pub run_id: String,
     pub project_id: String,
     pub command_id: String,
     pub command_name: String,
@@ -317,6 +331,7 @@ pub struct RunningInfo {
 #[serde(rename_all = "camelCase")]
 struct LogChunk {
     pid: u32,
+    run_id: String,
     /// "out" | "err"
     stream: &'static str,
     ts: u64,
@@ -327,6 +342,7 @@ struct LogChunk {
 #[serde(rename_all = "camelCase")]
 struct ProcExit {
     pid: u32,
+    run_id: String,
     /// 程序退出码;被强杀或异常时可能为 null
     code: Option<i32>,
     duration_ms: u64,
@@ -447,9 +463,20 @@ impl Drop for JobObject {
 
 // ---------------------------------------------------------------- 进程注册表
 
-struct RunningProc {
+#[derive(Clone)]
+struct RunIdentity {
     project_id: String,
     command_id: String,
+    fingerprint: [u8; 32],
+}
+
+const STOP_IDLE: u8 = 0;
+const STOP_IN_PROGRESS: u8 = 1;
+const STOP_DONE: u8 = 2;
+
+struct RunningProc {
+    run_id: String,
+    identity: RunIdentity,
     command_name: String,
     started_at_ms: u64,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
@@ -458,10 +485,66 @@ struct RunningProc {
     shell: String,
     cwd: String,
     env: HashMap<String, String>,
+    alerts: Arc<Mutex<CommandAlerts>>,
+    stop_state: Arc<AtomicU8>,
 }
 
 #[derive(Default)]
-struct ProcessRegistry(Mutex<HashMap<u32, RunningProc>>);
+struct CommandAlerts {
+    enabled: bool,
+    stopping: bool,
+    generation: u64,
+    errors: ErrorAlerts,
+}
+
+impl CommandAlerts {
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled || self.stopping {
+            return;
+        }
+        self.enabled = enabled;
+        self.generation += 1;
+        self.errors = ErrorAlerts::default();
+    }
+
+    fn stop(&mut self) {
+        self.set_enabled(false);
+        self.stopping = true;
+    }
+
+    fn collect(
+        &mut self,
+        lines: &[(Stream, String)],
+        now: Instant,
+    ) -> Option<(u64, ErrorAlert)> {
+        if !self.enabled {
+            return None;
+        }
+        let mut alert = self.errors.take_due(now);
+        for (_, line) in lines {
+            if let Some(next) = self.errors.observe(line, now) {
+                alert = Some(next);
+            }
+        }
+        alert.map(|alert| (self.generation, alert))
+    }
+}
+
+impl RunningProc {
+    fn info(&self, pid: u32) -> RunningInfo {
+        RunningInfo {
+            pid,
+            run_id: self.run_id.clone(),
+            project_id: self.identity.project_id.clone(),
+            command_id: self.identity.command_id.clone(),
+            command_name: self.command_name.clone(),
+            started_at_ms: self.started_at_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessRegistry(Mutex<HashMap<u32, RunningProc>>, AtomicU64, Mutex<()>);
 
 // ---------------------------------------------------------------- 工具
 
@@ -761,9 +844,13 @@ async fn read_stream<R: AsyncRead + Unpin>(
 async fn batch_writer(
     app: AppHandle,
     pid: u32,
+    run_id: String,
+    command_name: String,
+    alerts: Arc<Mutex<CommandAlerts>>,
     mut rx: mpsc::Receiver<(Stream, String)>,
 ) {
     let mut buf: Vec<(Stream, String)> = Vec::with_capacity(128);
+    let mut alert_deadline: Option<Instant> = None;
     loop {
         match timeout(Duration::from_millis(LOG_FLUSH_MS), rx.recv()).await {
             Ok(Some(first)) => {
@@ -776,18 +863,80 @@ async fn batch_writer(
                 }
             }
             Ok(None) => break, // 两个读取任务都已结束
-            Err(_) => {}       // 50ms 到点,冲刷半批
+            Err(_) => {}       // 无新输出时也检查待汇总的错误
         }
-        flush_chunks(&app, pid, &mut buf);
+        let now = Instant::now();
+        let alert = if !buf.is_empty() || alert_deadline.is_some_and(|due| now >= due) {
+            let mut state = alerts.lock().unwrap();
+            let alert = state.collect(&buf, now);
+            alert_deadline = state.errors.deadline();
+            alert
+        } else {
+            None
+        };
+        flush_chunks(&app, pid, &run_id, &mut buf);
+        if let Some((generation, alert)) = alert {
+            send_error_alert(&app, &run_id, &command_name, alerts.clone(), generation, alert);
+        }
     }
-    flush_chunks(&app, pid, &mut buf);
 }
 
-fn flush_chunks(app: &AppHandle, pid: u32, buf: &mut Vec<(Stream, String)>) {
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandErrorAlert {
+    run_id: String,
+    command_name: String,
+    count: usize,
+    summary: String,
+}
+
+fn send_error_alert(
+    app: &AppHandle,
+    run_id: &str,
+    command_name: &str,
+    alerts: Arc<Mutex<CommandAlerts>>,
+    generation: u64,
+    alert: ErrorAlert,
+) {
+    let payload = CommandErrorAlert {
+        run_id: run_id.to_owned(),
+        command_name: command_name.to_owned(),
+        count: alert.count,
+        summary: alert.summary,
+    };
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        {
+            let state = alerts.lock().unwrap();
+            if !state.enabled || state.generation != generation {
+                return;
+            }
+        }
+        if let Some(main) = handle.get_webview_window("main") {
+            if main.is_visible().unwrap_or(false) && main.is_focused().unwrap_or(false) {
+                let _ = main.emit("proc:error-alert", payload);
+                return;
+            }
+        }
+        let body = if payload.count > 1 {
+            format!("收到 {} 条不同的错误，请在 XON 中查看日志。", payload.count)
+        } else {
+            "命令输出了错误，请在 XON 中查看日志。".into()
+        };
+        let _ = handle.notification().builder()
+            .title(format!("XON · {}", payload.command_name))
+            .body(body)
+            .show();
+    });
+}
+
+fn flush_chunks(app: &AppHandle, pid: u32, run_id: &str, buf: &mut Vec<(Stream, String)>) {
     if buf.is_empty() {
         return;
     }
     let ts = now_ms();
+    app.state::<mcp_logs::LogHistory>().push(run_id, ts, buf);
     let mut out_lines: Vec<String> = Vec::new();
     let mut err_lines: Vec<String> = Vec::new();
     for (stream, line) in buf.drain(..) {
@@ -802,7 +951,13 @@ fn flush_chunks(app: &AppHandle, pid: u32, buf: &mut Vec<(Stream, String)>) {
         if lines.is_empty() {
             continue;
         }
-        let _ = app.emit("proc:log", LogChunk { pid, stream: stream.as_str(), ts, lines });
+        let _ = app.emit("proc:log", LogChunk {
+            pid,
+            run_id: run_id.to_owned(),
+            stream: stream.as_str(),
+            ts,
+            lines,
+        });
     }
 }
 
@@ -822,10 +977,19 @@ fn load_config() -> Result<AppConfig, String> {
 /// 原子写入:先写临时文件再改名,写一半崩溃不会损坏旧配置。
 /// 每天首次保存时备份一份,保留最近 BACKUP_KEEP 份。
 #[tauri::command]
-fn save_config(config: AppConfig) -> Result<(), String> {
+fn save_config(app: AppHandle, config: AppConfig, registry: State<'_, ProcessRegistry>) -> Result<(), String> {
+    let control = app.state::<mcp_control::McpControl>();
+    let result = control.commit_config(&config, || write_config(&config));
+    control.notify(&app);
+    result?;
+    sync_command_alerts(&config, &registry);
+    Ok(())
+}
+
+fn write_config(config: &AppConfig) -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    let json = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
     let tmp = dir.join("data.json.tmp");
     let target = dir.join("data.json");
     if target.exists() {
@@ -833,6 +997,48 @@ fn save_config(config: AppConfig) -> Result<(), String> {
     }
     std::fs::write(&tmp, &json).map_err(|e| format!("写入配置失败: {e}"))?;
     std::fs::rename(&tmp, &target).map_err(|e| format!("替换配置失败: {e}"))
+}
+
+#[tauri::command]
+fn mcp_status(control: State<'_, mcp_control::McpControl>) -> mcp_control::McpStatus {
+    mcp_control::mcp_status(control)
+}
+
+#[tauri::command]
+async fn mcp_set_enabled(app: AppHandle, enabled: bool) -> Result<mcp_control::McpStatus, String> {
+    mcp_control::mcp_set_enabled(app, enabled).await
+}
+
+#[tauri::command]
+fn mcp_set_command_allowed(
+    app: AppHandle,
+    project_id: String,
+    command_id: String,
+    allowed: bool,
+) -> Result<mcp_control::McpStatus, String> {
+    mcp_control::mcp_set_command_allowed(app, project_id, command_id, allowed)
+}
+
+fn enabled_command_alerts(config: &AppConfig) -> std::collections::HashSet<(&str, &str)> {
+    let mut projects: Vec<_> = config.projects.iter().collect();
+    let mut groups: Vec<_> = config.groups.iter().collect();
+    while let Some(group) = groups.pop() {
+        projects.extend(&group.projects);
+        groups.extend(&group.groups);
+    }
+    projects.into_iter().flat_map(|project| {
+        project.commands.iter()
+            .filter(|command| command.notify_on_error)
+            .map(move |command| (project.id.as_str(), command.id.as_str()))
+    }).collect()
+}
+
+fn sync_command_alerts(config: &AppConfig, registry: &ProcessRegistry) {
+    let enabled = enabled_command_alerts(config);
+    for process in registry.0.lock().unwrap().values() {
+        let key = (process.identity.project_id.as_str(), process.identity.command_id.as_str());
+        process.alerts.lock().unwrap().set_enabled(enabled.contains(&key));
+    }
 }
 
 /// 导出配置到指定文件(路径由前端系统保存对话框提供)
@@ -1135,6 +1341,19 @@ async fn start_process(
     registry: State<'_, ProcessRegistry>,
     req: StartRequest,
 ) -> Result<StartInfo, String> {
+    start_process_core(&app, &registry, req)
+}
+
+fn start_process_core(
+    app: &AppHandle,
+    registry: &ProcessRegistry,
+    req: StartRequest,
+) -> Result<StartInfo, String> {
+    let identity = RunIdentity {
+        fingerprint: mcp_control::fingerprint(&req),
+        project_id: req.project_id.clone(),
+        command_id: req.command_id.clone(),
+    };
     // 0. Shell 分支: 支持 Cmd 与 PowerShell (带 Bypass 策略)
     let mut command = if req.shell.eq_ignore_ascii_case("powershell") {
         let mut c = Command::new("powershell");
@@ -1187,48 +1406,57 @@ async fn start_process(
         command.env(k, v);
     }
 
+    // 启动与退出清理共用闸门；不在进程表锁内执行 Windows 进程创建。
+    let _launch = registry.2.lock().unwrap();
+    if EXIT_CLEANUP_DONE.load(Ordering::SeqCst) {
+        return Err("XON 正在退出".into());
+    }
+    if registry.0.lock().unwrap().values().any(|p| {
+        p.identity.project_id == identity.project_id && p.identity.command_id == identity.command_id
+    }) {
+        return Err("该命令已在运行".into());
+    }
+
     let job = JobObject::create_with_kill_on_close()
         .map_err(|e| format!("初始化 Job Object 失败: {e}"))?;
 
-    let mut child = command
-        .spawn()
+    let mut child = command.kill_on_drop(true).spawn()
         .map_err(|e| format!("启动失败: {e}"))?;
     let pid = child.id().ok_or("启动失败:未获得进程 ID")?;
     let started_at_ms = now_ms();
+    let run_id = format!("{}-{started_at_ms}-{}", std::process::id(), registry.1.fetch_add(1, Ordering::Relaxed));
 
     // 进程仍处于挂起状态,先纳管再放行,确保从第一条指令起就受 Job 约束
-    if let Err(e) = job.assign_process(pid) {
-        let _ = job.terminate(1);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(format!("进程监管挂载失败: {e}"));
-    }
-    if let Err(e) = resume_process_threads(pid) {
-        let _ = job.terminate(1);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(e);
-    }
+    // 出错时 Job 和 kill_on_drop 回收仍挂起的进程。
+    job.assign_process(pid)?;
+    resume_process_threads(pid)?;
     let job_holder = Arc::new(job);
 
     let stdin = child.stdin.take();
     let stdin_holder = Arc::new(AsyncMutex::new(stdin));
-
-    registry.0.lock().unwrap().insert(
-        pid,
-        RunningProc {
-            project_id: req.project_id,
-            command_id: req.command_id,
-            command_name: req.command_name,
-            started_at_ms,
-            stdin: stdin_holder,
-            job: job_holder.clone(),
-            stop_cmd: req.stop_cmd,
-            shell: req.shell,
-            cwd: req.cwd,
-            env: req.env,
-        },
-    );
+    let alerts = Arc::new(Mutex::new(CommandAlerts {
+        enabled: req.notify_on_error,
+        ..CommandAlerts::default()
+    }));
+    let command_name = req.command_name.clone();
+    let process = RunningProc {
+        run_id: run_id.clone(),
+        identity: identity.clone(),
+        command_name: req.command_name,
+        started_at_ms,
+        stdin: stdin_holder,
+        job: job_holder.clone(),
+        stop_cmd: req.stop_cmd,
+        shell: req.shell,
+        cwd: req.cwd,
+        env: req.env,
+        alerts: alerts.clone(),
+        stop_state: Arc::new(AtomicU8::new(STOP_IDLE)),
+    };
+    let info = process.info(pid);
+    registry.0.lock().unwrap().insert(pid, process);
+    app.state::<mcp_logs::LogHistory>().register(run_id.clone(), identity);
+    let _ = app.emit("proc:started", info);
 
     let stdout = child.stdout.take().expect("stdout 已声明为 piped");
     let stderr = child.stderr.take().expect("stderr 已声明为 piped");
@@ -1237,21 +1465,42 @@ async fn start_process(
     tokio::spawn(read_stream(stderr, Stream::Err, tx.clone()));
     drop(tx);
 
-    tokio::spawn(batch_writer(app.clone(), pid, rx));
+    let mut log_task = tokio::spawn(batch_writer(app.clone(), pid, run_id.clone(), command_name, alerts, rx));
 
-    // 监视任务:等待退出 → 终止 Job 残留(清理孤儿进程) → 广播退出码与时长 → 移出注册表
+    // 先清理 Job 残留并等待日志尾批，再发布退出，避免最后一批日志落到下一次运行。
     let app2 = app.clone();
-    let job_for_monitor = job_holder.clone();
+    let exit_run_id = run_id.clone();
     tokio::spawn(async move {
         let code = child.wait().await.ok().and_then(|s| s.code());
-        // 根进程退出后静默终止 Job 残留成员, 杜绝深层孙子进程逃逸成为僵尸
-        let _ = job_for_monitor.terminate(1);
+        let _ = job_holder.terminate(1);
         let duration_ms = now_ms().saturating_sub(started_at_ms);
-        let _ = app2.emit("proc:exit", ProcExit { pid, code, duration_ms });
-        app2.state::<ProcessRegistry>().0.lock().unwrap().remove(&pid);
+        if timeout(Duration::from_millis(500), &mut log_task).await.is_err() {
+            log_task.abort();
+        }
+        let state = app2.state::<ProcessRegistry>();
+        loop {
+            let stopping = {
+                let mut processes = state.0.lock().unwrap();
+                match processes.get(&pid).filter(|p| p.run_id == exit_run_id) {
+                    // 停止脚本可能按名称清理服务；它结束前不允许启动同一命令。
+                    Some(process) if process.stop_state.load(Ordering::Acquire) == STOP_IN_PROGRESS => true,
+                    Some(_) => {
+                        processes.remove(&pid);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if !stopping {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        app2.state::<mcp_logs::LogHistory>().finish(&exit_run_id);
+        let _ = app2.emit("proc:exit", ProcExit { pid, run_id: exit_run_id, code, duration_ms });
     });
 
-    Ok(StartInfo { pid, started_at_ms })
+    Ok(StartInfo { pid, run_id, started_at_ms })
 }
 
 /// 执行自定义停止命令:挂起创建 → 挂入独立 Job → 恢复。
@@ -1321,23 +1570,74 @@ async fn run_stop_command(stop_cmd: &str, shell: &str, cwd: &str, env: &HashMap<
 }
 
 #[tauri::command]
-async fn stop_process(registry: State<'_, ProcessRegistry>, pid: u32) -> Result<bool, String> {
-    let proc_data = {
-        let guard = registry.0.lock().unwrap();
-        guard.get(&pid).map(|p| (p.job.clone(), p.stop_cmd.clone(), p.shell.clone(), p.cwd.clone(), p.env.clone()))
-    };
-    let Some((job, stop_cmd, shell, cwd, env)) = proc_data else {
-        return Ok(false);
-    };
+async fn stop_process(registry: State<'_, ProcessRegistry>, run_id: String) -> Result<bool, String> {
+    match prepare_stop(&registry, &run_id, |_| true)? {
+        Some(target) => stop_process_core(target).await,
+        None => Ok(false),
+    }
+}
 
+struct StopTarget {
+    job: Arc<JobObject>,
+    stop_cmd: String,
+    shell: String,
+    cwd: String,
+    env: HashMap<String, String>,
+    stop_state: Arc<AtomicU8>,
+}
+
+impl Drop for StopTarget {
+    fn drop(&mut self) {
+        let _ = self.stop_state.compare_exchange(
+            STOP_IN_PROGRESS, STOP_IDLE, Ordering::AcqRel, Ordering::Acquire,
+        );
+    }
+}
+
+fn prepare_stop(
+    registry: &ProcessRegistry,
+    run_id: &str,
+    allowed: impl FnOnce(&RunIdentity) -> bool,
+) -> Result<Option<StopTarget>, String> {
+    let processes = registry.0.lock().unwrap();
+    if EXIT_CLEANUP_DONE.load(Ordering::SeqCst) {
+        return Err("XON 正在退出".into());
+    }
+    let Some(process) = processes.values().find(|p| p.run_id == run_id) else {
+        return Ok(None);
+    };
+    if !allowed(&process.identity) {
+        return Ok(None);
+    }
+    match process.stop_state.compare_exchange(
+        STOP_IDLE, STOP_IN_PROGRESS, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(STOP_DONE) => return Ok(None),
+        Err(_) => return Err("该实例已在停止中".into()),
+    }
+    process.alerts.lock().unwrap().stop();
+    Ok(Some(StopTarget {
+        job: process.job.clone(),
+        stop_cmd: process.stop_cmd.clone(),
+        shell: process.shell.clone(),
+        cwd: process.cwd.clone(),
+        env: process.env.clone(),
+        stop_state: process.stop_state.clone(),
+    }))
+}
+
+async fn stop_process_core(target: StopTarget) -> Result<bool, String> {
+    let job = &target.job;
     // 如果指定了自定义停止命令, 优先执行析构指令(如 docker compose down)
-    if !stop_cmd.trim().is_empty() {
-        run_stop_command(&stop_cmd, &shell, &cwd, &env).await;
+    if !target.stop_cmd.trim().is_empty() {
+        run_stop_command(&target.stop_cmd, &target.shell, &target.cwd, &target.env).await;
 
         // 等待原进程树自然排空(最多 3 秒)
         let drain_deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < drain_deadline {
             if job.active_processes() == 0 {
+                target.stop_state.store(STOP_DONE, Ordering::Release);
                 return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1350,13 +1650,14 @@ async fn stop_process(registry: State<'_, ProcessRegistry>, pid: u32) -> Result<
     // 2. 排空等待(Drain): 轮询 ActiveProcesses 直到归零(上限 3s)
     // 保证 node.exe/webpack 等完全死透并释放网络端口/文件锁, 彻底杜绝重启时的 EADDRINUSE
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        if job.active_processes() == 0 {
-            break;
+    while job.active_processes() > 0 {
+        if std::time::Instant::now() >= deadline {
+            return Err("终止请求已发送，但进程树尚未退出".into());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    target.stop_state.store(STOP_DONE, Ordering::Release);
     Ok(true)
 }
 
@@ -1364,7 +1665,10 @@ async fn stop_process(registry: State<'_, ProcessRegistry>, pid: u32) -> Result<
 async fn stop_all_processes(registry: State<'_, ProcessRegistry>) -> Result<(), String> {
     let jobs: Vec<Arc<JobObject>> = {
         let guard = registry.0.lock().unwrap();
-        guard.values().map(|p| p.job.clone()).collect()
+        guard.values().map(|p| {
+            p.alerts.lock().unwrap().stop();
+            p.job.clone()
+        }).collect()
     };
     for job in &jobs {
         let _ = job.terminate(1);
@@ -1415,18 +1719,16 @@ async fn send_input(
 
 #[tauri::command]
 fn list_running(registry: State<'_, ProcessRegistry>) -> Vec<RunningInfo> {
-    registry
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(pid, p)| RunningInfo {
-            pid: *pid,
-            project_id: p.project_id.clone(),
-            command_id: p.command_id.clone(),
-            command_name: p.command_name.clone(),
-            started_at_ms: p.started_at_ms,
-        })
+    list_running_core(&registry, |_| true)
+}
+
+fn list_running_core(
+    registry: &ProcessRegistry,
+    mut allowed: impl FnMut(&RunIdentity) -> bool,
+) -> Vec<RunningInfo> {
+    registry.0.lock().unwrap().iter()
+        .filter(|(_, process)| allowed(&process.identity))
+        .map(|(pid, process)| process.info(*pid))
         .collect()
 }
 
@@ -1435,6 +1737,55 @@ fn list_running(registry: State<'_, ProcessRegistry>) -> Vec<RunningInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_alert_config_round_trip() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "projects": [{ "id": "legacy", "name": "旧项目", "commands": [
+                { "id": "watch", "name": "Watch" }
+            ] }],
+            "groups": [{ "id": "outer", "name": "外层", "groups": [{ "id": "inner", "name": "内层", "projects": [
+                { "id": "project", "name": "项目", "commands": [
+                    { "id": "watch", "name": "Watch", "notifyOnError": true },
+                    { "id": "build", "name": "Build", "notifyOnError": false }
+                ] }
+            ] }] }]
+        })).unwrap();
+        assert!(!config.projects[0].commands[0].notify_on_error);
+        assert_eq!(enabled_command_alerts(&config), [("project", "watch")].into());
+
+        let json = serde_json::to_value(&config).unwrap();
+        let commands = &json["groups"][0]["groups"][0]["projects"][0]["commands"];
+        assert_eq!(commands[0]["notifyOnError"], true);
+        assert_eq!(commands[1]["notifyOnError"], false);
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(enabled_command_alerts(&restored), enabled_command_alerts(&config));
+    }
+
+    #[test]
+    fn error_alert_can_be_changed_while_running_and_stops_cleanly() {
+        let mut state = CommandAlerts::default();
+        let now = Instant::now();
+        let first = [(Stream::Out, "error CS1002: ; expected".to_owned())];
+        let next = [(Stream::Err, "Unhandled exception. Test exception".to_owned())];
+        assert!(state.collect(&first, now).is_none());
+        state.set_enabled(true);
+        let (generation, alert) = state.collect(&first, now).unwrap();
+        assert_eq!(alert.count, 1);
+        assert!(state.collect(&next, now).is_none());
+        assert!(state.errors.deadline().is_some());
+
+        state.set_enabled(false);
+        assert_ne!(state.generation, generation);
+        assert!(state.errors.deadline().is_none());
+        assert!(state.collect(&[], now + Duration::from_secs(60)).is_none());
+
+        state.set_enabled(true);
+        assert!(state.collect(&next, now).is_some());
+        state.stop();
+        state.set_enabled(true);
+        assert!(state.collect(&first, now).is_none());
+    }
 
     fn lines_from(chunks: &[&[u8]]) -> Vec<String> {
         let mut dec = LineDecoder::new();
@@ -1714,24 +2065,28 @@ fn harden_webview(webview: tauri::webview::PlatformWebview) {
 
 /// 退出清理只执行一次:托盘退出后 app.exit 还会再触发 ExitRequested,
 /// 重复执行会把停止脚本跑两遍并额外阻塞退出。
-static EXIT_CLEANUP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXIT_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 
 /// 退出前停掉所有运行中的进程树(同步:原子调用内核 TerminateJobObject)
 fn stop_all_sync(app: &AppHandle) {
-    use std::sync::atomic::Ordering;
     if EXIT_CLEANUP_DONE.swap(true, Ordering::SeqCst) {
         return;
     }
+    app.state::<mcp_control::McpControl>().shutdown();
     let registry = app.state::<ProcessRegistry>();
     let (jobs, stop_cmds): (
         Vec<Arc<JobObject>>,
         Vec<(String, String, String, HashMap<String, String>)>,
     ) = {
+        let _launch = registry.2.lock().unwrap();
         let guard = registry.0.lock().unwrap();
-        let jobs = guard.values().map(|p| p.job.clone()).collect();
+        let jobs = guard.values().map(|p| {
+            p.alerts.lock().unwrap().stop();
+            p.job.clone()
+        }).collect();
         let stop_cmds = guard
             .values()
-            .filter(|p| !p.stop_cmd.trim().is_empty())
+            .filter(|p| !p.stop_cmd.trim().is_empty() && p.stop_state.load(Ordering::Acquire) == STOP_IDLE)
             .map(|p| (p.stop_cmd.clone(), p.shell.clone(), p.cwd.clone(), p.env.clone()))
             .collect();
         (jobs, stop_cmds)
@@ -1817,11 +2172,17 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(ProcessRegistry::default())
+        .manage(mcp_control::McpControl::load())
+        .manage(mcp_logs::LogHistory::default())
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
+            mcp_status,
+            mcp_set_enabled,
+            mcp_set_command_allowed,
             export_config,
             import_config,
             start_process,
@@ -1883,6 +2244,10 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<mcp_control::McpControl>().restore(&handle);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

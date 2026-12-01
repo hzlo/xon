@@ -4,6 +4,7 @@
 import { nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { listFonts } from "../api.js";
 import { checkUpdate } from "../updater.js";
+import { initMcp, setMcpEnabled, store } from "../stores/app.js";
 import { ChevronDown, RefreshCw } from "lucide-vue-next";
 import FontPicker from "./FontPicker.vue";
 
@@ -13,6 +14,17 @@ const props = defineProps({
   version: { type: String, default: "0.1.10" },
 });
 const emit = defineEmits(["submit", "cancel", "show-update"]);
+
+const mcpError = ref("");
+
+async function onToggleMcp() {
+  mcpError.value = "";
+  try {
+    await setMcpEnabled(!store.mcp.value.enabled);
+  } catch (err) {
+    mcpError.value = `切换 MCP 服务失败：${err?.message || err}`;
+  }
+}
 
 // 检查更新状态
 const checkingUpdate = ref(false);
@@ -223,6 +235,36 @@ function submit() {
           </div>
         </div>
 
+        <div class="field" role="group" aria-label="MCP 服务">
+          <label>MCP 服务</label>
+          <div class="update-card">
+            <div class="update-meta" role="status">
+              <span v-if="!store.mcpReady.value">{{ store.mcpStatusError.value ? '状态不可用' : '正在读取状态…' }}</span>
+              <span v-else-if="!store.mcp.value.enabled">已关闭</span>
+              <span v-else-if="store.mcp.value.listening">正在监听</span>
+              <span v-else>已启用，未监听</span>
+            </div>
+            <button
+              v-if="!store.mcpReady.value && store.mcpStatusError.value"
+              type="button"
+              class="btn-secondary btn-sm"
+              :disabled="store.mcpBusy.value"
+              @click="initMcp"
+            >重试</button>
+            <button
+              v-else
+              type="button"
+              class="btn-secondary btn-sm"
+              :disabled="!store.mcpReady.value || store.mcpBusy.value"
+              @click="onToggleMcp"
+            >{{ store.mcp.value.enabled ? '关闭 MCP' : '启用 MCP' }}</button>
+          </div>
+          <span class="mcp-hint">默认关闭；仅允许 MCP 客户端执行已在命令编辑器中单独授权的命令。切换立即生效。</span>
+          <span v-if="store.mcpStatusError.value" class="field-error" role="alert">读取 MCP 状态失败：{{ store.mcpStatusError.value }}</span>
+          <span v-if="store.mcp.value.error" class="field-error" role="alert">{{ store.mcp.value.error }}</span>
+          <span v-if="mcpError" class="field-error" role="alert">{{ mcpError }}</span>
+        </div>
+
         <!-- 软件版本与在线更新 -->
         <div class="field update-field">
           <label>关于与更新</label>
@@ -262,6 +304,10 @@ function submit() {
   margin: 0 0 var(--space-xl);
   font-size: 1.0769rem;
   font-weight: 600;
+}
+.mcp-hint {
+  color: var(--color-muted-foreground);
+  font-size: 0.8rem;
 }
 .field-row {
   display: flex;

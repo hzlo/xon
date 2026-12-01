@@ -28,8 +28,10 @@ import {
   notify,
   removeScenario,
   runScenario,
+  selectCommand,
+  selectRun,
   stopAll,
-  stopPid,
+  stopRun,
   stopScenario,
   updateCommand,
   updateProject,
@@ -181,10 +183,10 @@ function submitDialog(form) {
   } else if (d.kind === "command") {
     if (d.mode === "edit") {
       updateCommand(d.command, form);
-      store.selectedKey.value = commandKey(d.project.id, d.command.id);
+      selectCommand(commandKey(d.project.id, d.command.id));
     } else {
       const cmd = addCommand(d.project, form);
-      store.selectedKey.value = commandKey(d.project.id, cmd.id);
+      selectCommand(commandKey(d.project.id, cmd.id));
     }
   }
   closeDialog();
@@ -245,7 +247,7 @@ function openManageScenario() {
 async function runActiveScenario() {
   if (!activeScenario.value) return;
   const n = await runScenario(activeScenario.value);
-  if (n === 0) notify("方案里的命令都已在运行,或已不存在");
+  if (n === 0) notify("方案没有启动新命令");
 }
 
 const isCurrentScenarioRunning = computed(() => isScenarioRunning(activeScenario.value));
@@ -284,8 +286,8 @@ const runningList = computed(() => {
   for (const entry of store.running.values()) {
     const loc = locateCommand(entry.key);
     result.push({
+      runId: entry.runId,
       pid: entry.pid,
-      key: entry.key,
       commandName: entry.commandName,
       projectName: loc?.project?.name || "未知项目",
       cmd: loc?.command?.cmd || "",
@@ -294,10 +296,6 @@ const runningList = computed(() => {
   }
   return result;
 });
-
-function selectRunningCommand(key) {
-  store.selectedKey.value = key;
-}
 
 function submitScenario(form) {
   const editing = scenarioOpen.value?.scenario;
@@ -453,10 +451,10 @@ async function onImport() {
             <div class="running-items-list">
               <div
                 v-for="item in runningList"
-                :key="item.pid"
+                :key="item.runId"
                 class="running-item"
-                :class="{ 'is-selected': store.selectedKey.value === item.key }"
-                @click="selectRunningCommand(item.key)"
+                :class="{ 'is-selected': store.selectedRun.value?.runId === item.runId }"
+                @click="selectRun(item.runId)"
               >
                 <span class="status-dot running" aria-hidden="true">
                   <span class="dot-inner"></span>
@@ -477,7 +475,7 @@ async function onImport() {
                 <button
                   class="item-stop-btn"
                   :title="`停止 ${item.commandName}`"
-                  @click.stop="stopPid(item.pid)"
+                  @click.stop="stopRun(item.runId)"
                 >
                   <Square :size="11" />
                 </button>
@@ -559,9 +557,11 @@ async function onImport() {
 
     <EditDialog
       v-if="dialog"
+      :key="dialog.command?.id ?? dialog.project?.id ?? dialog.kind"
       :kind="dialog.kind"
       :title="dialogTitle"
       :initial="dialogInitial"
+      :mcp-project-id="dialog.kind === 'command' && dialog.mode === 'edit' ? dialog.project.id : ''"
       :defaults="{
         dir: dialog.project?.dir ?? dialog.parentGroup?.projects?.[0]?.dir ?? '',
         saveDir: dialog.project?.saveDir ?? '',

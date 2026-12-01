@@ -1,4 +1,4 @@
-// 前端状态层:配置树、运行中进程、日志缓冲(每个 pid 一条,浅响应 + 批量冲刷)。
+// 前端状态层:配置树、运行中进程、日志缓冲(按 runId 区分每次运行,浅响应 + 批量冲刷)。
 // 日志行是不可变的追加型记录,按 MASTER.md 的 Vue 注意事项用 shallowReactive 承载,
 // 后端 50ms 批量事件到达后先入普通队列,统一在 50ms 定时器里合并进响应式数组。
 
@@ -122,32 +122,37 @@ export const store = {
   loadError: ref(null),
   /** @type {import("vue").Reactive<import("api.js").AppConfig>} */
   config: reactive({ version: 1, groups: [], projects: [], scenarios: [], settings: { ...DEFAULT_SETTINGS } }),
-  /** pid → { pid, projectId, commandId, commandName, key, startedAtMs } */
+  /** runId → RunningInfo + 命令 key */
   running: reactive(new Map()),
   /** 通过方案启动的方案 ID 集合(用于控制标题栏方案停止按钮) */
   launchedScenarioIds: ref(new Set()),
   /** 运行方案列表(引用 config.scenarios,单独暴露便于模板使用) */
   scenarios: computed(() => store.config.scenarios ?? []),
-  /** pid → 浅响应日志行数组 [{ id, stream, ts, text }];Map 本身必须响应式,否则恢复会话后新缓冲不会触发重算 */
+  /** runId → 浅响应日志行数组 [{ id, stream, ts, text }] */
   logs: shallowReactive(new Map()),
-  /** "projectId/commandId" → 最近一次会话的 pid(响应式:选中态依赖它) */
-  lastPidByCommand: reactive(new Map()),
-  /** "projectId/commandId" → { code, durationMs, atMs } */
+  /** "projectId/commandId" → 最近一次会话的元数据（含退出后的 PID 展示） */
+  lastRunByCommand: shallowReactive(new Map()),
+  /** "projectId/commandId" → 最近一次会话的退出记录 */
   lastExitByCommand: reactive(new Map()),
-  /** 当前选中的命令 key */
   selectedKey: ref(null),
+  explicitRunId: ref(null),
+  /** MCP 授权状态独立于可导入、导出的项目配置 */
+  mcp: ref({ enabled: false, listening: false, authorized: [] }),
+  mcpReady: ref(false),
+  mcpBusy: ref(false),
+  mcpStatusError: ref(""),
   /** 1s 心跳,用于运行时长显示 */
   now: ref(Date.now()),
 
   runningCount: computed(() => store.running.size),
-  selectedPid: computed(() => {
+  selectedRun: computed(() => {
     const key = store.selectedKey.value;
-    return key ? store.lastPidByCommand.get(key) ?? null : null;
+    if (!key) return null;
+    const explicit = store.running.get(store.explicitRunId.value);
+    if (explicit?.key === key) return explicit;
+    return runningOf(key) ?? store.lastRunByCommand.get(key) ?? null;
   }),
-  selectedLines: computed(() => {
-    const pid = store.selectedPid.value;
-    return pid != null && store.logs.has(pid) ? store.logs.get(pid) : null;
-  }),
+  selectedLines: computed(() => store.logs.get(store.selectedRun.value?.runId) ?? null),
 };
 
 setInterval(() => {
@@ -172,74 +177,97 @@ export function locateCommand(key) {
 }
 
 export function runningOf(key) {
+  let latest = null;
+  const preferredId = store.lastRunByCommand.get(key)?.runId;
   for (const p of store.running.values()) {
-    if (p.key === key) return p;
+    if (p.key !== key) continue;
+    if (!latest || p.startedAtMs > latest.startedAtMs ||
+        (p.startedAtMs === latest.startedAtMs && p.runId === preferredId)) latest = p;
   }
-  return null;
+  return latest;
+}
+
+export function selectCommand(key) {
+  store.explicitRunId.value = null;
+  store.selectedKey.value = key;
+}
+
+export function selectRun(runId) {
+  const entry = store.running.get(runId);
+  if (!entry) return;
+  store.selectedKey.value = entry.key;
+  store.explicitRunId.value = runId;
 }
 
 // ---------------------------------------------------------------- 日志缓冲
 
-function logBufferFor(pid) {
-  let buf = store.logs.get(pid);
+function logBufferFor(runId) {
+  let buf = store.logs.get(runId);
   if (!buf) {
     buf = shallowReactive([]);
-    store.logs.set(pid, buf);
+    store.logs.set(runId, buf);
   }
   return buf;
 }
 
-const pendingByPid = new Map();
+const pendingByRun = new Map();
 const MAX_PENDING_LINES = MAX_LOG_LINES * 2;
+const MAX_UNREGISTERED_LOGS = 128;
 let flushTimer = null;
 
 function queueLog(chunk) {
-  let pending = pendingByPid.get(chunk.pid);
+  const { runId } = chunk;
+  if (!runId || (terminalRuns.has(runId) && !terminalRuns.get(runId)?.exit && !store.logs.has(runId))) return;
+  let pending = pendingByRun.get(runId);
   if (!pending) {
     pending = [];
-    pendingByPid.set(chunk.pid, pending);
+    pendingByRun.set(runId, pending);
+    if (!store.logs.has(runId) && pendingByRun.size > MAX_UNREGISTERED_LOGS) {
+      for (const id of pendingByRun.keys()) {
+        if (id !== runId && !store.logs.has(id)) {
+          pendingByRun.delete(id);
+          break;
+        }
+      }
+    }
   }
   for (const text of chunk.lines) {
     pending.push({ id: ++lineIdSeq, stream: chunk.stream, ts: chunk.ts, text });
   }
-  // 前端卡顿时也只保留最近的输出,避免单个 PID 无限挤占内存
-  if (pending.length > MAX_PENDING_LINES) {
-    pending.splice(0, pending.length - MAX_PENDING_LINES);
-  }
-  if (flushTimer == null) {
-    flushTimer = setTimeout(flushLogs, LOG_FLUSH_MS);
+  if (pending.length > MAX_PENDING_LINES) pending.splice(0, pending.length - MAX_PENDING_LINES);
+  if (flushTimer == null) flushTimer = setTimeout(flushLogs, LOG_FLUSH_MS);
+}
+
+function flushRunLogs(runId) {
+  const buf = store.logs.get(runId);
+  const pending = pendingByRun.get(runId);
+  // 日志可能早于启动事件或快照，先保留，直到拿到运行会话元数据。
+  if (!buf || !pending) return;
+  pendingByRun.delete(runId);
+  const from = Math.max(0, pending.length - MAX_LOG_LINES);
+  const overflow = buf.length + pending.length - from - MAX_LOG_LINES;
+  if (overflow > 0) buf.splice(0, overflow);
+  // 分段追加，以免超长数组触发实参数量上限。
+  for (let i = from; i < pending.length; i += 1024) {
+    buf.push(...pending.slice(i, i + 1024));
   }
 }
 
 function flushLogs() {
   flushTimer = null;
-  for (const [pid, pending] of pendingByPid) {
-    const buf = logBufferFor(pid);
-    // 先裁掉缓冲中必然被挤出的旧行,再逐段追加,避免 push(...pending)
-    // 在超长数组上触发实参数量上限(RangeError)并阻断所有 PID 的刷新
-    const total = buf.length + pending.length;
-    const overflow = total - MAX_LOG_LINES;
-    if (overflow > 0 && buf.length > 0) {
-      buf.splice(0, Math.min(overflow, buf.length));
-    }
-    for (let i = 0; i < pending.length; i += 1024) {
-      buf.push(...pending.slice(i, i + 1024));
-    }
-    pending.length = 0;
-    if (buf.length > MAX_LOG_LINES) {
-      buf.splice(0, buf.length - MAX_LOG_LINES);
-    }
-  }
-  pendingByPid.clear();
+  for (const runId of pendingByRun.keys()) flushRunLogs(runId);
 }
 
-function appendSysLine(pid, text) {
-  const buf = logBufferFor(pid);
-  buf.push({ id: ++lineIdSeq, stream: "sys", ts: Date.now(), text });
+function appendSysLine(runId, text, ts = Date.now()) {
+  const buf = logBufferFor(runId);
+  if (buf.length >= MAX_LOG_LINES) buf.shift();
+  buf.push({ id: ++lineIdSeq, stream: "sys", ts, text });
 }
 
-export function clearLog(pid) {
-  if (pid != null) store.logs.get(pid)?.splice(0);
+export function clearLog(runId) {
+  if (runId == null) return;
+  pendingByRun.delete(runId);
+  store.logs.get(runId)?.splice(0);
 }
 
 // ---------------------------------------------------------------- 初始化与事件
@@ -266,6 +294,21 @@ function flattenLegacyGroups(config) {
 }
 
 export async function initStore() {
+  // 优先注册退出、日志监听，覆盖启动事件注册窗口内的快退和早期输出。
+  const subscribe = (subscription) => subscription.catch((err) => notify(`订阅运行事件失败：${err?.message || err}`));
+  await Promise.all([subscribe(api.onProcExit(recordExit)), subscribe(api.onProcLog(queueLog))]);
+  await Promise.all([
+    subscribe(api.onProcStarted((info) => registerRun(info))),
+    subscribe(api.onProcErrorAlert(({ commandName, count, summary }) => {
+      const detail = count > 1 ? `有 ${count} 个不同错误` : "发生错误";
+      notify(`命令「${commandName}」${detail}：${summary}`);
+    })),
+  ]);
+  void initMcp();
+  const runningSnapshot = api.listRunning().then((list) => {
+    for (const info of list) registerRun(info, true);
+  }).catch((err) => notify(`读取运行列表失败：${err?.message || err}`));
+
   let config = null;
   try {
     config = await api.loadConfig();
@@ -275,8 +318,6 @@ export async function initStore() {
     console.error("配置加载失败，已禁止自动保存:", err);
     notify(`配置加载失败，已禁止自动保存: ${message}`);
   }
-  const runningList = await api.listRunning().catch(() => []);
-
   if (config) {
     store.loadError.value = null;
     store.config.version = config.version ?? 1;
@@ -299,90 +340,126 @@ export async function initStore() {
     applySettings(store.config.settings);
   }
 
-  for (const info of runningList) {
-    const key = commandKey(info.projectId, info.commandId);
-    store.running.set(info.pid, { ...info, key });
-    store.lastPidByCommand.set(key, info.pid);
-  }
-
-  await api.onProcLog((chunk) => {
-    queueLog(chunk);
-    const p = store.running.get(chunk.pid);
-    if (p && store.selectedKey.value === p.key) {
-      store.lastPidByCommand.set(p.key, chunk.pid);
-    }
-  });
-
-  await api.onProcExit((exit) => {
-    const p = store.running.get(exit.pid);
-    if (p) {
-      store.lastExitByCommand.set(p.key, {
-        code: exit.code,
-        durationMs: exit.durationMs,
-        atMs: Date.now(),
-      });
-      store.running.delete(exit.pid);
-    } else {
-      // 启动响应尚未返回时进程就已退出:先缓存,等响应到达后再合并,避免死 PID 永久占运行态。
-      // 这里不写退出分割线,否则 startCommandCore 合并时会重复追加一条。
-      rememberEarlyExit(exit);
-    }
-    // 若该命令所属方案中的所有命令均已停止,从已启动方案集合移除
-    if (store.launchedScenarioIds.value.size > 0) {
-      const next = new Set(store.launchedScenarioIds.value);
-      let changed = false;
-      for (const sId of next) {
-        const sc = (store.config.scenarios ?? []).find((s) => s.id === sId);
-        if (!sc) {
-          next.delete(sId);
-          changed = true;
-          continue;
-        }
-        const hasRunning = (sc.items ?? []).some((it) => runningOf(commandKey(it.projectId, it.commandId)) != null);
-        if (!hasRunning) {
-          next.delete(sId);
-          changed = true;
-        }
-      }
-      if (changed) {
-        store.launchedScenarioIds.value = next;
-      }
-    }
-    if (p) {
-      appendSysLine(
-        exit.pid,
-        exit.code == null
-          ? `— 进程已终止(无退出码),运行 ${formatDuration(exit.durationMs)} —`
-          : `— 进程已退出,退出码 ${exit.code},运行 ${formatDuration(exit.durationMs)} —`,
-      );
-    }
-  });
-
+  await runningSnapshot;
   store.loaded.value = true;
-  if (!config) return;
-  selectFirstCommand();
+  if (config) selectFirstCommand();
 }
 
 // ---------------------------------------------------------------- 持久化
 
 let persistTimer = null;
+let configRevision = 0;
+let savedRevision = 0;
+let configOps = Promise.resolve();
+
+function enqueueConfigOp(task) {
+  const result = configOps.then(task);
+  configOps = result.catch(() => {});
+  return result;
+}
+
+async function savePendingConfig() {
+  if (!configReady || store.loadError.value) throw new Error("配置未成功加载，无法保存");
+  const revision = configRevision;
+  if (savedRevision === revision) return;
+  const plain = JSON.parse(JSON.stringify({
+    version: store.config.version,
+    groups: store.config.groups,
+    projects: store.config.projects ?? [],
+    scenarios: store.config.scenarios ?? [],
+    settings: store.config.settings,
+  }));
+  await api.saveConfig(plain);
+  savedRevision = revision;
+}
 
 export function persist() {
-  // 配置未成功加载(或解析失败)时禁止落盘,否则会用默认空配置覆盖原文件
+  // 配置未成功加载(或解析失败)时禁止落盘,否则会用默认空配置覆盖原文件。
   if (!configReady || store.loadError.value) return;
+  configRevision += 1;
   clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
-    const plain = JSON.parse(
-      JSON.stringify({
-        version: store.config.version,
-        groups: store.config.groups,
-        projects: store.config.projects ?? [],
-        scenarios: store.config.scenarios ?? [],
-        settings: store.config.settings,
-      }),
-    );
-    api.saveConfig(plain).catch((e) => console.error("保存配置失败", e));
+    enqueueConfigOp(savePendingConfig).catch((err) => notify(`保存配置失败：${err?.message || err}`));
   }, PERSIST_DEBOUNCE_MS);
+}
+
+// ---------------------------------------------------------------- MCP 授权
+
+let mcpSubscribed = false;
+let mcpEventVersion = 0;
+
+function applyMcpStatus(status) {
+  store.mcp.value = status;
+  store.mcpReady.value = true;
+  store.mcpStatusError.value = "";
+}
+
+async function fetchMcpStatus() {
+  const version = mcpEventVersion;
+  const status = await api.mcpStatus();
+  if (version === mcpEventVersion) applyMcpStatus(status);
+}
+
+export async function initMcp() {
+  if (store.mcpBusy.value) return;
+  store.mcpBusy.value = true;
+  try {
+    if (!mcpSubscribed) {
+      await api.onMcpStatus((status) => {
+        mcpEventVersion += 1;
+        applyMcpStatus(status);
+      });
+      mcpSubscribed = true;
+    }
+    await fetchMcpStatus();
+  } catch (err) {
+    store.mcpStatusError.value = String(err?.message || err);
+  } finally {
+    store.mcpBusy.value = false;
+  }
+}
+
+async function updateMcpStatus(change) {
+  if (!store.mcpReady.value || store.mcpBusy.value) throw new Error("MCP 状态未就绪，请重试");
+  store.mcpBusy.value = true;
+  try {
+    await change();
+  } finally {
+    store.mcpBusy.value = false;
+  }
+}
+
+async function applyMcpChange(request) {
+  const version = mcpEventVersion;
+  const status = await request();
+  if (version === mcpEventVersion) applyMcpStatus(status);
+  else await fetchMcpStatus(); // 广播可能比调用结果更新，用新查询对齐而不是覆盖它。
+}
+
+export function setMcpEnabled(enabled) {
+  return updateMcpStatus(() => applyMcpChange(() => api.mcpSetEnabled(enabled)));
+}
+
+export function mcpCommandVersion(projectId, commandId) {
+  const loc = locateById(projectId, commandId);
+  if (!loc || ![undefined, "", "service", "task"].includes(loc.command.kind) ||
+      loc.command.pipeline || !loc.command.cmd?.trim()) return null;
+  return JSON.stringify([loc.project.dir, loc.project.saveDir, loc.command]);
+}
+
+export function setMcpCommandAllowed(projectId, commandId, allowed, version, isDraftClean) {
+  // 保存与授权共用队列；授权只作用于编辑器里看到且已落盘的版本。
+  return updateMcpStatus(() => enqueueConfigOp(async () => {
+    const assertCurrent = () => {
+      if (!version || !isDraftClean() || mcpCommandVersion(projectId, commandId) !== version) {
+        throw new Error("命令配置已修改，请保存后重新打开编辑器");
+      }
+    };
+    assertCurrent();
+    await savePendingConfig();
+    assertCurrent();
+    await applyMcpChange(() => api.mcpSetCommandAllowed(projectId, commandId, allowed));
+  }));
 }
 
 // ---------------------------------------------------------------- CRUD
@@ -556,6 +633,7 @@ export function addCommand(project, spec) {
     cwd: isPipeline ? "" : spec.cwd || "",
     env: spec.env ?? {},
     kind: spec.kind || (isTaskCommand(spec) ? "task" : "service"),
+    notifyOnError: spec.notifyOnError === true,
     ...(pipeline ? { pipeline } : {}),
   };
   project.commands.push(command);
@@ -568,6 +646,7 @@ export function updateCommand(command, spec) {
   command.name = spec.name;
   command.stopCmd = spec.stopCmd || "";
   command.env = spec.env ?? {};
+  command.notifyOnError = spec.notifyOnError === true;
   if (spec.kind) command.kind = spec.kind;
   if (isPipeline) {
     command.pipeline = { ...spec.pipeline };
@@ -586,7 +665,7 @@ export function updateCommand(command, spec) {
 export function removeCommand(project, command) {
   stopIfRunning(project, command, true);
   const key = commandKey(project.id, command.id);
-  if (store.selectedKey.value === key) store.selectedKey.value = null;
+  if (store.selectedKey.value === key) selectCommand(null);
   project.commands.splice(project.commands.indexOf(command), 1);
   // 同步清理运行方案里引用了该命令的条目
   const cid = command.id;
@@ -605,32 +684,69 @@ function genId(prefix) {
 
 // ---------------------------------------------------------------- 进程操作
 
-const EARLY_EXIT_LIMIT = 128;
-const EARLY_EXIT_MAX_AGE_MS = 60_000;
-/** 启动响应返回前就收到的退出事件:pid → ProcExit + receivedAt */
-const earlyExits = new Map();
-/** 每条命令的启停操作串行化,防止并发启动产生多个实例 */
+// 运行 ID 不复用。保留终态标记，迟到的快照/启动响应不会重建已结束的会话。
+// null = 已合并退出；{ exit } = 先收到退出；{ missing } = stop 返回未匹配，仍可接收迟到的退出。
+const terminalRuns = new Map();
+/** 每条命令的启停操作串行化,防止前端重复并发启动 */
 const commandOpChains = new Map();
 
-function rememberEarlyExit(exit) {
-  const now = Date.now();
-  earlyExits.set(exit.pid, { ...exit, receivedAt: now });
-  // 过期事件必须丢掉:否则 PID 被系统复用后,新进程会被误判为"启动前已退出"
-  for (const [pid, entry] of earlyExits) {
-    if (now - entry.receivedAt > EARLY_EXIT_MAX_AGE_MS) earlyExits.delete(pid);
-  }
-  while (earlyExits.size > EARLY_EXIT_LIMIT) {
-    earlyExits.delete(earlyExits.keys().next().value);
-  }
+function dropSupersededLogs(entry) {
+  if (!entry || store.running.has(entry.runId) || store.lastRunByCommand.get(entry.key)?.runId === entry.runId) return;
+  store.logs.delete(entry.runId);
+  pendingByRun.delete(entry.runId);
 }
 
-function takeEarlyExit(pid, startedAtMs) {
-  const entry = earlyExits.get(pid);
-  if (!entry) return null;
-  earlyExits.delete(pid);
-  // 退出事件估算的启动时间应与本次启动响应吻合,避免 PID 复用时张冠李戴
-  const estimatedStart = entry.receivedAt - entry.durationMs;
-  return Math.abs(estimatedStart - startedAtMs) <= 5000 ? entry : null;
+function registerRun(info, fromSnapshot = false) {
+  const { runId } = info;
+  if (!runId || store.running.has(runId)) return;
+  const terminal = terminalRuns.get(runId);
+  if (terminalRuns.has(runId) && !terminal?.exit) return;
+  const key = commandKey(info.projectId, info.commandId);
+  const entry = { ...info, key };
+  const last = store.lastRunByCommand.get(key);
+  if (!last || info.startedAtMs > last.startedAtMs || (!fromSnapshot && info.startedAtMs === last.startedAtMs)) {
+    store.lastRunByCommand.set(key, entry);
+    store.lastExitByCommand.delete(key);
+    dropSupersededLogs(last);
+  }
+  if (!terminal) store.running.set(runId, entry);
+  appendSysLine(runId, `— 已启动:PID ${info.pid} —`, info.startedAtMs);
+  flushRunLogs(runId);
+  if (terminal?.exit) finishRun(entry, terminal.exit);
+}
+
+function recordExit(exit) {
+  const { runId } = exit;
+  if (!runId || terminalRuns.get(runId) === null || terminalRuns.get(runId)?.exit) return;
+  const entry = store.running.get(runId) ?? terminalRuns.get(runId)?.missing;
+  if (entry) finishRun(entry, exit);
+  else terminalRuns.set(runId, { exit });
+}
+
+function finishRun(entry, exit) {
+  const { runId, key } = entry;
+  terminalRuns.set(runId, null);
+  store.running.delete(runId);
+  if (store.explicitRunId.value === runId) store.explicitRunId.value = null;
+  if (store.lastRunByCommand.get(key)?.runId === runId) {
+    store.lastExitByCommand.set(key, { code: exit.code, durationMs: exit.durationMs, atMs: Date.now() });
+  }
+  flushRunLogs(runId);
+  appendExitLine(runId, exit);
+  dropSupersededLogs(entry);
+  pruneStoppedScenarios();
+}
+
+function pruneStoppedScenarios() {
+  const current = store.launchedScenarioIds.value;
+  if (current.size === 0) return;
+  const next = new Set(current);
+  for (const id of current) {
+    if (startingScenarios.has(id)) continue;
+    const scenario = store.scenarios.value.find((s) => s.id === id);
+    if (!scenario?.items?.some((it) => runningOf(commandKey(it.projectId, it.commandId)))) next.delete(id);
+  }
+  if (current.size !== next.size) store.launchedScenarioIds.value = next;
 }
 
 function serializeCommandOp(key, task) {
@@ -644,9 +760,9 @@ function serializeCommandOp(key, task) {
   return chained;
 }
 
-function appendExitLine(pid, exit) {
+function appendExitLine(runId, exit) {
   appendSysLine(
-    pid,
+    runId,
     exit.code == null
       ? `— 进程已终止(无退出码),运行 ${formatDuration(exit.durationMs)} —`
       : `— 进程已退出,退出码 ${exit.code},运行 ${formatDuration(exit.durationMs)} —`,
@@ -656,13 +772,6 @@ function appendExitLine(pid, exit) {
 async function startCommandCore(project, command) {
   const key = commandKey(project.id, command.id);
   if (runningOf(key)) return;
-  // 同一命令重开新会话时,丢弃上一会话的日志缓冲,避免内存随重启次数增长
-  const prevPid = store.lastPidByCommand.get(key);
-  if (prevPid != null && !store.running.has(prevPid)) {
-    store.logs.delete(prevPid);
-    pendingByPid.delete(prevPid);
-    earlyExits.delete(prevPid);
-  }
   let req;
   if (command.kind === "pipeline" && command.pipeline) {
     const payload = buildPipelineStartPayload(project, command);
@@ -675,6 +784,7 @@ async function startCommandCore(project, command) {
       shell: payload.shell,
       cwd: payload.cwd,
       env: payload.env,
+      notifyOnError: command.notifyOnError === true,
     };
   } else {
     const env = { ...(command.env ?? {}) };
@@ -690,90 +800,77 @@ async function startCommandCore(project, command) {
       shell: command.shell || "cmd",
       cwd: command.cwd || project.dir || "",
       env,
+      notifyOnError: command.notifyOnError === true,
     };
   }
   const info = await api.startProcess(req).catch((e) => {
     notify(`启动「${command.name}」失败:${e}`);
     return null;
   });
-  if (!info) return;
-  const early = takeEarlyExit(info.pid, info.startedAtMs);
-  if (early) {
-    // 进程在启动响应返回前已经退出:不要再登记为运行中
-    store.lastPidByCommand.set(key, info.pid);
-    store.lastExitByCommand.set(key, {
-      code: early.code,
-      durationMs: early.durationMs,
-      atMs: Date.now(),
-    });
-    appendSysLine(info.pid, `— 已启动:pid ${info.pid} —`);
-    appendExitLine(info.pid, early);
-    store.selectedKey.value = key;
-    return;
-  }
-  const entry = { ...info, projectId: project.id, commandId: command.id, commandName: command.name, key };
-  store.running.set(info.pid, entry);
-  store.lastPidByCommand.set(key, info.pid);
-  store.selectedKey.value = key;
-  appendSysLine(info.pid, `— 已启动:pid ${info.pid} —`);
+  if (!info) return null;
+  registerRun({ ...info, projectId: req.projectId, commandId: req.commandId, commandName: req.commandName });
+  selectCommand(key);
+  return info.runId;
 }
 
 export function startCommand(project, command) {
   const key = commandKey(project.id, command.id);
-  if (runningOf(key)) return Promise.resolve();
+  if (runningOf(key)) return Promise.resolve(null);
   return serializeCommandOp(key, () => startCommandCore(project, command));
 }
 
-async function stopPidCore(pid) {
-  if (!store.running.has(pid)) return;
-  const p = store.running.get(pid);
-  const loc = locateCommand(p?.key);
-  if (loc?.command?.stopCmd) {
-    appendSysLine(pid, `— 正在执行停止命令: ${loc.command.stopCmd} —`);
+async function stopRunCore(runId) {
+  const entry = store.running.get(runId);
+  if (!entry) return false;
+  const stopCmd = locateCommand(entry.key)?.command.stopCmd;
+  if (stopCmd) {
+    flushRunLogs(runId);
+    appendSysLine(runId, `— 正在执行停止命令: ${stopCmd} —`);
   }
-  const stopped = await api.stopProcess(pid).catch(() => false);
-  // 后端已没有该 PID:对账清理前端残留,避免死 PID 永久占运行态
-  if (stopped === false) store.running.delete(pid);
-}
-
-export function stopPid(pid) {
-  const p = store.running.get(pid);
-  if (!p) return Promise.resolve();
-  return serializeCommandOp(p.key, () => stopPidCore(pid));
-}
-
-async function stopIfRunningCore(project, command, awaitStop = false) {
-  const p = runningOf(commandKey(project.id, command.id));
-  if (!p) return false;
-  if (command?.stopCmd) {
-    appendSysLine(p.pid, `— 正在执行停止命令: ${command.stopCmd} —`);
-  }
-  const promise = api
-    .stopProcess(p.pid)
-    .then((stopped) => {
-      if (stopped === false) store.running.delete(p.pid);
-      return stopped;
-    })
-    .catch(() => false);
-  if (awaitStop) {
-    const stopped = await promise;
-    if (stopped !== false) await waitForExit(p.pid);
+  try {
+    const stopped = await api.stopProcess(runId);
+    // 只在明确未匹配时清掉这个 runId；异常不代表进程已退出。
+    if (stopped === false && store.running.has(runId)) {
+      terminalRuns.set(runId, { missing: entry });
+      store.running.delete(runId);
+      if (store.explicitRunId.value === runId) store.explicitRunId.value = null;
+      dropSupersededLogs(entry);
+      pruneStoppedScenarios();
+    }
     return stopped;
+  } catch (err) {
+    notify(`停止「${entry.commandName}」失败：${err?.message || err}`);
+    return null;
   }
-  return promise;
+}
+
+export function stopRun(runId) {
+  const p = store.running.get(runId);
+  if (!p) return Promise.resolve(false);
+  return serializeCommandOp(p.key, () => stopRunCore(runId));
+}
+
+function runIdsOf(key) {
+  return [...store.running.values()].filter((entry) => entry.key === key).map((entry) => entry.runId);
 }
 
 export function stopIfRunning(project, command, awaitStop = false) {
   const key = commandKey(project.id, command.id);
-  if (!runningOf(key)) return Promise.resolve(false);
-  return serializeCommandOp(key, () => stopIfRunningCore(project, command, awaitStop));
+  const runIds = runIdsOf(key);
+  return serializeCommandOp(key, async () => {
+    for (const runId of runIds) {
+      const stopped = await stopRunCore(runId);
+      if (awaitStop && stopped === true) await waitForExit(runId);
+    }
+  });
 }
 
-function waitForExit(pid, timeoutMs = 5000) {
+function waitForExit(runId, timeoutMs = 5000) {
+  if (!store.running.has(runId)) return Promise.resolve();
   return new Promise((resolve) => {
     const started = Date.now();
     const timer = setInterval(() => {
-      if (!store.running.has(pid) || Date.now() - started > timeoutMs) {
+      if (!store.running.has(runId) || Date.now() - started > timeoutMs) {
         clearInterval(timer);
         resolve();
       }
@@ -781,10 +878,13 @@ function waitForExit(pid, timeoutMs = 5000) {
   });
 }
 
-export function restartCommand(project, command) {
+export function restartCommand(project, command, runId = runningOf(commandKey(project.id, command.id))?.runId) {
   const key = commandKey(project.id, command.id);
   return serializeCommandOp(key, async () => {
-    await stopIfRunningCore(project, command, true);
+    if (runId) {
+      const stopped = await stopRunCore(runId);
+      if (stopped === true) await waitForExit(runId);
+    }
     await startCommandCore(project, command);
   });
 }
@@ -875,6 +975,7 @@ export function duplicateCommand(project, command) {
     cwd: command.cwd || "",
     env: { ...(command.env ?? {}) },
     kind: command.kind,
+    notifyOnError: command.notifyOnError === true,
     ...(command.pipeline ? { pipeline: { ...command.pipeline } } : {}),
   };
   const newCmd = addCommand(project, spec);
@@ -924,12 +1025,12 @@ export async function copyToClipboard(text, successMsg = "已复制到剪贴板"
 /** 停止所有运行中的进程(同时取消仍在等待延时的方案启动) */
 export async function stopAll() {
   for (const scenario of store.config.scenarios ?? []) cancelScenarioRun(scenario.id);
-  store.launchedScenarioIds.value = new Set();
-  // 先等在途的启动/重启落地,否则刚点启动就点全部停止会漏掉尚未登记的 PID
+  // 等待在途的启动/重启落地，避免漏掉尚未登记的运行会话。
   await Promise.allSettled([...commandOpChains.values()]);
-  for (const pid of [...store.running.keys()]) {
-    await stopPid(pid);
+  for (const runId of [...store.running.keys()]) {
+    await stopRun(runId);
   }
+  pruneStoppedScenarios();
 }
 
 /** 自动选中第一个有效命令 */
@@ -937,7 +1038,7 @@ export function selectFirstCommand() {
   if (store.selectedKey.value) return;
   for (const p of store.config.projects ?? []) {
     if (p.commands?.length > 0) {
-      store.selectedKey.value = commandKey(p.id, p.commands[0].id);
+      selectCommand(commandKey(p.id, p.commands[0].id));
       return;
     }
   }
@@ -977,9 +1078,11 @@ export function updateScenario(scenario, name, items) {
 
 /** 方案启动代次:每次启动/停止递增,延时结束后据此判断是否已被取消 */
 const scenarioRunGenerations = new Map();
+const startingScenarios = new Map();
 
 export function cancelScenarioRun(scenarioId) {
   scenarioRunGenerations.set(scenarioId, (scenarioRunGenerations.get(scenarioId) ?? 0) + 1);
+  startingScenarios.delete(scenarioId);
 }
 
 export function removeScenario(scenario) {
@@ -999,6 +1102,7 @@ export function removeScenario(scenario) {
 export async function runScenario(scenario) {
   const generation = (scenarioRunGenerations.get(scenario.id) ?? 0) + 1;
   scenarioRunGenerations.set(scenario.id, generation);
+  startingScenarios.set(scenario.id, generation);
   const cancelled = () => scenarioRunGenerations.get(scenario.id) !== generation;
 
   const next = new Set(store.launchedScenarioIds.value);
@@ -1006,46 +1110,42 @@ export async function runScenario(scenario) {
   store.launchedScenarioIds.value = next;
 
   let started = 0;
-  for (const item of scenario.items ?? []) {
-    if (cancelled()) return started;
-    const loc = locateById(item.projectId, item.commandId);
-    if (!loc) continue;
-    if (runningOf(commandKey(loc.project.id, loc.command.id))) continue;
-    const delay = Number(item.delaySeconds) || 0;
-    if (delay > 0) {
-      notify(`方案「${scenario.name}」: 等待 ${delay} 秒后启动「${loc.command.name}」`);
-      await new Promise((r) => setTimeout(r, delay * 1000));
-    } else if (started > 0) {
-      await new Promise((r) => setTimeout(r, 400));
+  try {
+    for (const item of scenario.items ?? []) {
+      if (cancelled()) return started;
+      const loc = locateById(item.projectId, item.commandId);
+      if (!loc) continue;
+      if (runningOf(commandKey(loc.project.id, loc.command.id))) continue;
+      const delay = Number(item.delaySeconds) || 0;
+      if (delay > 0) {
+        notify(`方案「${scenario.name}」: 等待 ${delay} 秒后启动「${loc.command.name}」`);
+        await new Promise((r) => setTimeout(r, delay * 1000));
+      } else if (started > 0) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (cancelled()) return started;
+      const runId = await startCommand(loc.project, loc.command);
+      if (runId) started += 1;
+      // 只回收这次启动；同一命令的外部运行不应被误停。
+      if (cancelled()) {
+        if (runId) await stopRun(runId);
+        return started;
+      }
     }
-    if (cancelled()) return started;
-    await startCommand(loc.project, loc.command);
-    started += 1;
-    // 启动过程中被停止:立即回收刚起来的进程,不让它成为孤儿
-    if (cancelled()) {
-      const p = runningOf(commandKey(loc.project.id, loc.command.id));
-      if (p) await stopPid(p.pid);
-      return started;
-    }
+    return started;
+  } finally {
+    if (startingScenarios.get(scenario.id) === generation) startingScenarios.delete(scenario.id);
+    pruneStoppedScenarios();
   }
-  return started;
 }
 
 /** 停止方案包含的所有正在运行的命令 */
 export async function stopScenario(scenario) {
   if (!scenario) return;
   cancelScenarioRun(scenario.id);
-  const next = new Set(store.launchedScenarioIds.value);
-  next.delete(scenario.id);
-  store.launchedScenarioIds.value = next;
-
-  for (const item of scenario.items ?? []) {
-    const key = commandKey(item.projectId, item.commandId);
-    const p = runningOf(key);
-    if (p) {
-      await stopPid(p.pid);
-    }
-  }
+  const runIds = (scenario.items ?? []).flatMap((item) => runIdsOf(commandKey(item.projectId, item.commandId)));
+  for (const runId of new Set(runIds)) await stopRun(runId);
+  pruneStoppedScenarios();
 }
 
 /** 判断方案是否是通过方案启动且当前仍有命令在运行 */
@@ -1091,7 +1191,7 @@ export async function importConfigFromFile() {
   store.config.scenarios = imported.scenarios ?? [];
   store.config.settings = { ...DEFAULT_SETTINGS, ...(imported.settings ?? {}) };
   applySettings(store.config.settings);
-  store.selectedKey.value = null;
+  selectCommand(null);
   persist();
   selectFirstCommand();
   return true;
