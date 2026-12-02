@@ -520,7 +520,7 @@ function submit() {
               <input type="checkbox" v-model="form.notifyOnError" />
               <span>错误时提醒</span>
             </label>
-            <label v-if="mcpProjectId && form.kindType !== 'pipeline'" class="checkbox-label">
+            <label v-if="mcpProjectId" class="checkbox-label">
               <input
                 type="checkbox"
                 :checked="mcpAllowed"

@@ -7,17 +7,19 @@ import { applyMcpGrantChanges, commandKey, mcpCommandVersion, runningOf, store }
 
 const emit = defineEmits(["close"]);
 
+const allowAllGlobal = ref(!!store.mcp.value.allowAll);
+
 /** key → 勾选意图;初始值来自当前授权列表 */
 const checked = reactive(Object.fromEntries(
   (store.mcp.value.authorized ?? []).map(({ projectId, commandId }) =>
-    [`${projectId}/${commandId}`, true]),
+    [commandKey(projectId, commandId), true]),
 ));
 
 const busy = ref(false);
 const saveError = ref("");
 const collapsedProjects = reactive(new Set());
 
-/** 可授权的命令;容器构建与空命令不进入列表 */
+/** 可授权的命令;无效或空命令不进入列表 */
 const entries = computed(() => {
   const out = [];
   for (const project of store.config.projects ?? []) {
@@ -36,12 +38,15 @@ const entries = computed(() => {
   return out;
 });
 
-const checkedCount = computed(() =>
-  entries.value.reduce((sum, p) => sum + p.commands.filter((c) => checked[c.key]).length, 0));
-
-const allChecked = computed(() => checkedCount.value ===
+const totalCount = computed(() =>
   entries.value.reduce((sum, p) => sum + p.commands.length, 0));
-const anyChecked = computed(() => checkedCount.value > 0);
+
+const checkedCount = computed(() =>
+  allowAllGlobal.value
+    ? totalCount.value
+    : entries.value.reduce((sum, p) => sum + p.commands.filter((c) => checked[c.key]).length, 0));
+
+const anyChecked = computed(() => allowAllGlobal.value || checkedCount.value > 0);
 
 function isCollapsed(projectId) {
   return collapsedProjects.has(projectId);
@@ -71,14 +76,32 @@ function isProjectIndeterminate(project) {
 
 function toggleProject(project) {
   const next = !isProjectChecked(project);
+  if (!next) allowAllGlobal.value = false;
   for (const c of project.commands) checked[c.key] = next;
 }
 
 function toggleCommand(key) {
-  checked[key] = !checked[key];
+  const next = !checked[key];
+  if (!next) allowAllGlobal.value = false;
+  checked[key] = next;
+}
+
+function onCommandCheckboxChange(key, event) {
+  const next = !!event.target.checked;
+  if (!next) allowAllGlobal.value = false;
+  checked[key] = next;
+}
+
+function onToggleGlobalAllowAll(event) {
+  const next = !!event.target.checked;
+  allowAllGlobal.value = next;
+  if (next) {
+    for (const p of entries.value) for (const c of p.commands) checked[c.key] = true;
+  }
 }
 
 function clearAll() {
+  allowAllGlobal.value = false;
   for (const p of entries.value) for (const c of p.commands) checked[c.key] = false;
 }
 
@@ -87,12 +110,15 @@ async function save() {
   busy.value = true;
   saveError.value = "";
   try {
-    await applyMcpGrantChanges(Object.keys(checked)
-      .filter((key) => checked[key])
-      .map((key) => {
-        const [projectId, commandId] = key.split("/");
-        return { projectId, commandId };
-      }));
+    const desired = [];
+    if (!allowAllGlobal.value) {
+      for (const p of entries.value) {
+        for (const c of p.commands) {
+          if (checked[c.key]) desired.push({ projectId: p.projectId, commandId: c.commandId });
+        }
+      }
+    }
+    await applyMcpGrantChanges(desired, allowAllGlobal.value);
     emit("close");
   } catch (err) {
     saveError.value = `保存授权失败：${err?.message || err}`;
@@ -101,9 +127,10 @@ async function save() {
   }
 }
 
-/** 一键全部允许:全选并立即保存 */
+/** 一键全部允许:开启全局全部允许模式(含新增命令)并立即保存 */
 async function allowAll() {
   if (busy.value) return;
+  allowAllGlobal.value = true;
   for (const p of entries.value) for (const c of p.commands) checked[c.key] = true;
   await save();
 }
@@ -127,14 +154,25 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       </header>
 
       <div class="action-bar">
-        <span class="count-pill">已选 {{ checkedCount }} 项</span>
+        <label class="global-toggle">
+          <input
+            type="checkbox"
+            :checked="allowAllGlobal"
+            :disabled="busy"
+            @change="onToggleGlobalAllowAll"
+          />
+          <span>全局全部允许（新增命令默认允许）</span>
+        </label>
+        <span class="count-pill">
+          {{ allowAllGlobal ? `全局允许（${checkedCount} 项）` : `已选 ${checkedCount} 项` }}
+        </span>
         <div class="tool-btns">
           <button
             type="button"
             class="tool-btn allow-all-btn"
-            :disabled="busy || allChecked"
+            :disabled="busy || allowAllGlobal"
             @click="allowAll"
-          >全部允许</button>
+          >{{ allowAllGlobal ? '已全局允许' : '全部允许' }}</button>
           <button type="button" class="btn-ghost tool-btn" :disabled="busy || !anyChecked" @click="clearAll">清空</button>
           <span class="tool-sep"></span>
           <button type="button" class="btn-ghost tool-btn" @click="expandAll">展开</button>
@@ -185,8 +223,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               <label class="checkbox-wrap" @click.stop>
                 <input
                   type="checkbox"
-                  v-model="checked[command.key]"
+                  :checked="!!checked[command.key]"
                   :disabled="busy"
+                  @change="onCommandCheckboxChange(command.key, $event)"
                 />
               </label>
               <div class="cmd-meta">
@@ -207,7 +246,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
         <div class="footer-right">
           <button type="button" class="btn-secondary" :disabled="busy" @click="emit('close')">取消</button>
           <button type="button" class="btn-primary" :disabled="busy" @click="save">
-            {{ busy ? '保存中…' : `保存授权${checkedCount > 0 ? `（${checkedCount} 项）` : ''}` }}
+            {{ busy ? '保存中…' : (allowAllGlobal ? '保存授权（全局允许）' : `保存授权${checkedCount > 0 ? `（${checkedCount} 项）` : ''}`) }}
           </button>
         </div>
       </footer>
@@ -243,7 +282,26 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: var(--space-md);
+  flex-wrap: wrap;
+  gap: var(--space-sm) var(--space-md);
+}
+
+.global-toggle {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--color-foreground);
+  cursor: pointer;
+  user-select: none;
+}
+.global-toggle input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+  margin: 0;
 }
 
 .count-pill {

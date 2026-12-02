@@ -137,7 +137,7 @@ export const store = {
   selectedKey: ref(null),
   explicitRunId: ref(null),
   /** MCP 授权状态独立于可导入、导出的项目配置 */
-  mcp: ref({ enabled: false, listening: false, authorized: [] }),
+  mcp: ref({ enabled: false, listening: false, allowAll: false, authorized: [] }),
   mcpReady: ref(false),
   mcpBusy: ref(false),
   mcpStatusError: ref(""),
@@ -302,6 +302,18 @@ export async function initStore() {
     subscribe(api.onConfigChanged(() => {
       reloadConfig().catch((err) => notify(`同步 MCP 配置变更失败：${err?.message || err}`));
     })),
+    subscribe(api.onScenarioStarted(({ scenarioId }) => {
+      if (!scenarioId || store.launchedScenarioIds.value.has(scenarioId)) return;
+      const next = new Set(store.launchedScenarioIds.value);
+      next.add(scenarioId);
+      store.launchedScenarioIds.value = next;
+    })),
+    subscribe(api.onScenarioStopped(({ scenarioId }) => {
+      if (!scenarioId || !store.launchedScenarioIds.value.has(scenarioId)) return;
+      const next = new Set(store.launchedScenarioIds.value);
+      next.delete(scenarioId);
+      store.launchedScenarioIds.value = next;
+    })),
     subscribe(api.onProcErrorAlert(({ commandName, count, summary }) => {
       const detail = count > 1 ? `有 ${count} 个不同错误` : "发生错误";
       notify(`命令「${commandName}」${detail}：${summary}`);
@@ -362,6 +374,9 @@ async function reloadConfig() {
       notify(`配置重载失败: ${message}`);
       return;
     }
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    savedRevision = configRevision;
     const { projects, migrated } = flattenLegacyGroups(config);
     store.config.version = config.version ?? 1;
     store.config.groups = [];
@@ -371,6 +386,10 @@ async function reloadConfig() {
     applySettings(store.config.settings);
     store.loadError.value = null;
     configReady = true;
+    if (store.selectedKey.value && !locateCommand(store.selectedKey.value)) {
+      selectCommand(null);
+      selectFirstCommand();
+    }
     if (migrated) persist();
   });
 }
@@ -470,10 +489,27 @@ export function setMcpEnabled(enabled) {
   return updateMcpStatus(() => applyMcpChange(() => api.mcpSetEnabled(enabled)));
 }
 
+export function setMcpAllowAll(allowAll) {
+  return updateMcpStatus(() => applyMcpChange(() => api.mcpSetAllowAll(allowAll)));
+}
+
 export function mcpCommandVersion(projectId, commandId) {
   const loc = locateById(projectId, commandId);
-  if (!loc || ![undefined, "", "service", "task"].includes(loc.command.kind) ||
-      loc.command.pipeline || !loc.command.cmd?.trim()) return null;
+  if (!loc) return null;
+  if (loc.command.kind === "pipeline" || loc.command.pipeline) {
+    return JSON.stringify([
+      loc.project.dir,
+      loc.project.sshHost,
+      loc.project.gitTunnel,
+      loc.project.remoteSaveDir,
+      loc.project.remotePublicUrl,
+      loc.command.env ?? {},
+      loc.command.pipeline ?? null,
+    ]);
+  }
+  if (![undefined, "", "service", "task"].includes(loc.command.kind) || !loc.command.cmd?.trim()) {
+    return null;
+  }
   // 只取影响执行与授权指纹的字段;改名、错误提醒等编辑不应锁住 MCP 授权。
   return JSON.stringify([
     loc.project.dir,
@@ -501,32 +537,20 @@ export function setMcpCommandAllowed(projectId, commandId, allowed, version) {
   }));
 }
 
-/** 授权管理弹窗批量保存:与当前授权求差,只提交变化的命令 */
-export function applyMcpGrantChanges(desired) {
-  const want = new Map(desired.map(({ projectId, commandId }) =>
-    [`${projectId}/${commandId}`, { projectId, commandId }]));
+/** 授权管理弹窗批量保存:支持全局全部允许与按命令白名单一次原子更新 */
+export function applyMcpGrantChanges(desired, allowAll = false) {
+  const currentAllowAll = !!store.mcp.value.allowAll;
   const current = store.mcp.value.authorized ?? [];
-  const changes = [];
-  for (const entry of want.values()) {
-    if (!current.some(({ projectId, commandId }) =>
-      projectId === entry.projectId && commandId === entry.commandId)) {
-      changes.push({ ...entry, allowed: true });
-    }
+  const wantKeys = new Set(desired.map(({ projectId, commandId }) => commandKey(projectId, commandId)));
+  const currentKeys = new Set(current.map(({ projectId, commandId }) => commandKey(projectId, commandId)));
+  const sameGrants =
+    wantKeys.size === currentKeys.size && [...wantKeys].every((k) => currentKeys.has(k));
+  if (allowAll === currentAllowAll && (allowAll || sameGrants)) {
+    return Promise.resolve();
   }
-  for (const { projectId, commandId } of current) {
-    if (!want.has(`${projectId}/${commandId}`)) {
-      changes.push({ projectId, commandId, allowed: false });
-    }
-  }
-  if (changes.length === 0) return Promise.resolve();
   return updateMcpStatus(() => enqueueConfigOp(async () => {
     await savePendingConfig();
-    let last;
-    for (const change of changes) {
-      last = await applyMcpChange(() =>
-        api.mcpSetCommandAllowed(change.projectId, change.commandId, change.allowed));
-    }
-    return last;
+    return applyMcpChange(() => api.mcpSetGrants(allowAll, allowAll ? [] : desired));
   }));
 }
 

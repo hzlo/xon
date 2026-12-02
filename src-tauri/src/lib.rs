@@ -963,8 +963,16 @@ fn flush_chunks(app: &AppHandle, pid: u32, run_id: &str, buf: &mut Vec<(Stream, 
 
 // ---------------------------------------------------------------- 命令
 
-#[tauri::command]
-fn load_config() -> Result<AppConfig, String> {
+/// 配置读写串行锁：保证 UI 与 MCP 并发读写 data.json 时不发生覆盖竞态。
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn with_config_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap();
+    f()
+}
+
+fn read_config_raw() -> Result<AppConfig, String> {
     let path = data_dir().join("data.json");
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -974,12 +982,17 @@ fn load_config() -> Result<AppConfig, String> {
     serde_json::from_str(&text).map_err(|e| format!("配置解析失败(文件未被改动): {e}"))
 }
 
+#[tauri::command]
+fn load_config() -> Result<AppConfig, String> {
+    with_config_lock(read_config_raw)
+}
+
 /// 原子写入:先写临时文件再改名,写一半崩溃不会损坏旧配置。
 /// 每天首次保存时备份一份,保留最近 BACKUP_KEEP 份。
 #[tauri::command]
 fn save_config(app: AppHandle, config: AppConfig, registry: State<'_, ProcessRegistry>) -> Result<(), String> {
     let control = app.state::<mcp_control::McpControl>();
-    let result = control.commit_config(&config, || write_config(&config));
+    let result = with_config_lock(|| control.commit_config(&config, || write_config(&config)));
     control.notify(&app);
     result?;
     sync_command_alerts(&config, &registry);
@@ -990,13 +1003,21 @@ fn write_config(config: &AppConfig) -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let json = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
-    let tmp = dir.join("data.json.tmp");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("data.json.{}-{seq}.tmp", std::process::id()));
     let target = dir.join("data.json");
     if target.exists() {
         backup_config(&dir, &json);
     }
-    std::fs::write(&tmp, &json).map_err(|e| format!("写入配置失败: {e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| format!("替换配置失败: {e}"))
+    if let Err(e) = std::fs::write(&tmp, &json) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入配置失败: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换配置失败: {e}"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1007,6 +1028,20 @@ fn mcp_status(control: State<'_, mcp_control::McpControl>) -> mcp_control::McpSt
 #[tauri::command]
 async fn mcp_set_enabled(app: AppHandle, enabled: bool) -> Result<mcp_control::McpStatus, String> {
     mcp_control::mcp_set_enabled(app, enabled).await
+}
+
+#[tauri::command]
+fn mcp_set_allow_all(app: AppHandle, allow_all: bool) -> Result<mcp_control::McpStatus, String> {
+    mcp_control::mcp_set_allow_all(app, allow_all)
+}
+
+#[tauri::command]
+fn mcp_set_grants(
+    app: AppHandle,
+    allow_all: bool,
+    commands: Vec<mcp_control::AuthorizedCommand>,
+) -> Result<mcp_control::McpStatus, String> {
+    mcp_control::mcp_set_grants(app, allow_all, commands)
 }
 
 #[tauri::command]
@@ -1662,7 +1697,8 @@ async fn stop_process_core(target: StopTarget) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn stop_all_processes(registry: State<'_, ProcessRegistry>) -> Result<(), String> {
+async fn stop_all_processes(app: AppHandle, registry: State<'_, ProcessRegistry>) -> Result<(), String> {
+    app.state::<mcp_control::McpControl>().cancel_all_scenarios();
     let jobs: Vec<Arc<JobObject>> = {
         let guard = registry.0.lock().unwrap();
         guard.values().map(|p| {
@@ -1684,19 +1720,11 @@ async fn stop_all_processes(registry: State<'_, ProcessRegistry>) -> Result<(), 
     Ok(())
 }
 
-/// 向运行中的进程写入一行标准输入并冲刷(末尾自动补换行)
-#[tauri::command]
-async fn send_input(
-    registry: State<'_, ProcessRegistry>,
-    pid: u32,
+async fn send_input_to_holder(
+    stdin_holder: Arc<AsyncMutex<Option<ChildStdin>>>,
     text: String,
+    closed_msg: String,
 ) -> Result<(), String> {
-    let stdin_holder = {
-        let guard = registry.0.lock().unwrap();
-        guard.get(&pid).map(|p| p.stdin.clone())
-    }
-    .ok_or_else(|| format!("进程 {pid} 未在运行"))?;
-
     let mut lock = stdin_holder.lock().await;
     if let Some(stdin) = lock.as_mut() {
         let mut data = text.into_bytes();
@@ -1713,8 +1741,23 @@ async fn send_input(
             .map_err(|e| format!("冲刷输入失败: {e}"))?;
         Ok(())
     } else {
-        Err(format!("进程 {pid} 的标准输入已关闭"))
+        Err(closed_msg)
     }
+}
+
+/// 向运行中的进程写入一行标准输入并冲刷(末尾自动补换行)
+#[tauri::command]
+async fn send_input(
+    registry: State<'_, ProcessRegistry>,
+    pid: u32,
+    text: String,
+) -> Result<(), String> {
+    let stdin_holder = {
+        let guard = registry.0.lock().unwrap();
+        guard.get(&pid).map(|p| p.stdin.clone())
+    }
+    .ok_or_else(|| format!("进程 {pid} 未在运行"))?;
+    send_input_to_holder(stdin_holder, text, format!("进程 {pid} 的标准输入已关闭")).await
 }
 
 #[tauri::command]
@@ -2182,6 +2225,8 @@ pub fn run() {
             save_config,
             mcp_status,
             mcp_set_enabled,
+            mcp_set_allow_all,
+            mcp_set_grants,
             mcp_set_command_allowed,
             export_config,
             import_config,

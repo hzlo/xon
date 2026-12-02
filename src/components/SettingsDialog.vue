@@ -243,7 +243,9 @@ function submit() {
             <div class="update-meta" role="status">
               <span v-if="!store.mcpReady.value">{{ store.mcpStatusError.value ? '状态不可用' : '正在读取状态…' }}</span>
               <span v-else-if="!store.mcp.value.enabled">已关闭</span>
-              <span v-else-if="store.mcp.value.listening">正在监听</span>
+              <span v-else-if="store.mcp.value.listening">
+                {{ store.mcp.value.allowAll ? '正在监听（全局全部允许）' : '正在监听' }}
+              </span>
               <span v-else>已启用，未监听</span>
             </div>
             <button

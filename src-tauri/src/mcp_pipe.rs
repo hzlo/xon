@@ -125,7 +125,7 @@ where
 /// 只连接及发送一次。若写入后失联，不假定 Start/Stop 未执行，也不重试。
 #[allow(dead_code)] // 由独立桥接程序使用。
 pub async fn call(request: Request) -> Reply {
-    let mutating = matches!(&request, Request::Start { .. } | Request::Stop { .. });
+    let mutating = !request.is_read_only();
     let endpoint = Endpoint::current()?;
     let bytes = encode(&request, REQUEST_MAX).map_err(|err| format!("Cannot encode the XON MCP request: {err}"))?;
     // Tokio 默认使用 SECURITY_IDENTIFICATION，不允许管道服务端以客户端身份执行操作。

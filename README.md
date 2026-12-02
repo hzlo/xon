@@ -113,19 +113,34 @@ npm run tauri build
 }
 ```
 
-客户端通过 stdio 与 `xon-mcp.exe` 通信，桥接程序通过仅当前 Windows 用户可访问的本机命名管道连接 XON。没有 HTTP 接口。MCP 只认已保存的配置；在 XON 里修改实际执行内容后，需要重新授权。
+客户端通过 stdio 与 `xon-mcp.exe` 通信，桥接程序通过仅当前 Windows 用户可访问的本机命名管道连接 XON。没有 HTTP 接口。MCP 只认已保存的配置；在 XON「授权管理」中可按命令单独授权，或开启**全部允许（全局模式）**使已有及后续新增命令默认全部允许。
 
 | 工具 | 用途 |
 | :--- | :--- |
-| `list_projects` | 列出可通过 MCP 使用的项目和命令，获取项目及命令 ID。 |
-| `list_running` | 列出运行实例，获取 `runId`。 |
-| `start` | 传入 `projectId` 和 `commandId`，启动已授权的本地命令。 |
+| `list_projects` | 列出所有项目、命令完整配置（含本地命令与容器流水线）及当前授权状态。 |
+| `create_project` | 创建项目（支持 `name`、`dir`、`saveDir`、默认 `sshHost`/`gitTunnel`/`remoteSaveDir`/`remotePublicUrl`）。 |
+| `update_project` | 修改已有项目的任意配置字段，XON 界面即时同步。 |
+| `delete_project` | 删除项目，自动停止其下运行中进程并清理方案引用。 |
+| `create_command` | 创建命令（支持 `service`、`task` 及远程 Docker 构建 `pipeline`、环境变量与错误提醒）。 |
+| `update_command` | 修改已有命令的配置或类型（含环境变量与 `pipeline` 参数）。 |
+| `delete_command` | 删除命令，自动停止运行中实例并清理方案引用。 |
+| `list_running` | 列出运行实例，获取 `runId` 与 `pid`。 |
+| `start` | 传入 `projectId` 和 `commandId`，启动本地命令或远程容器构建流水线。 |
 | `stop` | 传入 `runId`，停止对应的运行实例。 |
+| `restart` | 传入 `runId` 或 `projectId` + `commandId`，停止运行实例并按最新配置重新启动。 |
+| `stop_all` | 停止全部运行中的命令并取消待执行的方案延时启动。 |
+| `send_input` | 传入 `runId` 和 `text`，向运行中的进程标准输入（stdin）写入一行指令。 |
 | `get_logs` | 传入 `runId` 读取最近日志；下次把返回的 `nextCursor` 作为 `cursor` 继续读取。日志只在 XON 内存中短期保留。 |
-| `create_project` | 创建项目（`name` 必填、`dir` 可选），返回项目 ID，XON 界面即时同步。 |
-| `create_command` | 在已有项目下创建本地命令（`projectId`、`name`、`cmd` 必填，可选 `stopCmd`、`shell`、`cwd`、`kind`）。 |
+| `list_scenarios` | 列出所有运行方案及其命令项与延时配置。 |
+| `create_scenario` | 创建运行方案（批量启动命令组合与单项延时）。 |
+| `update_scenario` | 修改运行方案名称或命令列表。 |
+| `delete_scenario` | 删除运行方案。 |
+| `start_scenario` | 按方案顺序与配置的延时启动批量命令，XON 界面状态胶囊同步。 |
+| `stop_scenario` | 取消方案未执行的延时启动并停止方案内所有运行中命令。 |
+| `get_settings` | 读取当前 XON 界面设置（强调色、字体、字号、关闭行为）。 |
+| `update_settings` | 修改 XON 界面设置并即时应用同步。 |
 
-共提供以上七项工具。MCP 创建的命令**默认未授权**，需在 XON「授权管理」中勾选后 AI 才能运行它；不支持 pipeline 类命令、重启或删除配置。
+共提供以上 22 项工具，完整覆盖 XON 手动配置与运行控制的全部能力。
 
 ---
 

@@ -192,6 +192,14 @@ export function mcpSetEnabled(enabled) {
   return impl.mcpSetEnabled(enabled);
 }
 
+export function mcpSetAllowAll(allowAll) {
+  return impl.mcpSetAllowAll(allowAll);
+}
+
+export function mcpSetGrants(allowAll, commands) {
+  return impl.mcpSetGrants(allowAll, commands);
+}
+
 export function mcpSetCommandAllowed(projectId, commandId, allowed) {
   return impl.mcpSetCommandAllowed(projectId, commandId, allowed);
 }
@@ -199,6 +207,14 @@ export function mcpSetCommandAllowed(projectId, commandId, allowed) {
 /** @param {(status: McpStatus) => void} cb */
 export function onMcpStatus(cb) {
   return impl.onMcpStatus(cb);
+}
+
+export function onScenarioStarted(cb) {
+  return impl.onScenarioStarted(cb);
+}
+
+export function onScenarioStopped(cb) {
+  return impl.onScenarioStopped(cb);
 }
 
 /**
@@ -257,10 +273,14 @@ const tauriImpl = {
   onProcErrorAlert: (cb) => listen("proc:error-alert", (e) => cb(e.payload)),
   mcpStatus: () => invoke("mcp_status"),
   mcpSetEnabled: (enabled) => invoke("mcp_set_enabled", { enabled }),
+  mcpSetAllowAll: (allowAll) => invoke("mcp_set_allow_all", { allowAll }),
+  mcpSetGrants: (allowAll, commands) => invoke("mcp_set_grants", { allowAll, commands }),
   mcpSetCommandAllowed: (projectId, commandId, allowed) =>
     invoke("mcp_set_command_allowed", { projectId, commandId, allowed }),
   onMcpStatus: (cb) => listen("mcp:status", (e) => cb(e.payload)),
   onConfigChanged: (cb) => listen("config:changed", () => cb()),
+  onScenarioStarted: (cb) => listen("scenario:started", (e) => cb(e.payload)),
+  onScenarioStopped: (cb) => listen("scenario:stopped", (e) => cb(e.payload)),
 };
 
 // ---------------------------------------------------------------- 浏览器 mock
@@ -271,10 +291,13 @@ function createMockImpl() {
   const exitSubs = new Set();
   const mcpStatusSubs = new Set();
   const configChangedSubs = new Set();
+  const scenarioStartedSubs = new Set();
+  const scenarioStoppedSubs = new Set();
   const running = new Map(); // runId -> { info, timer }
   let nextPid = 48120;
   let nextRunId = 1;
   let mcpEnabled = false;
+  let mcpAllowAll = false;
   const authorized = new Map();
 
   /** @type {AppConfig} */
@@ -336,7 +359,11 @@ function createMockImpl() {
     if (!found) return null;
     const { project, command } = found;
     const { cmd, stopCmd = "", shell, cwd, kind = "", pipeline } = command;
-    if (!["", "service", "task"].includes(kind) || pipeline || !cmd?.trim()) return null;
+    if (kind === "pipeline" || pipeline) {
+      return JSON.stringify([project.dir || "", project.sshHost || "", project.gitTunnel || "",
+        project.remoteSaveDir || "", project.remotePublicUrl || "", command.env ?? {}, pipeline ?? null]);
+    }
+    if (!["", "service", "task"].includes(kind) || !cmd?.trim()) return null;
     const env = { ...(command.env ?? {}) };
     if (project.saveDir && !("XON_SAVE_DIR" in env)) env.XON_SAVE_DIR = project.saveDir;
     const entries = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -346,10 +373,18 @@ function createMockImpl() {
   }
 
   function mcpStatus() {
+    const authList = mcpAllowAll
+      ? (config.projects ?? []).flatMap((p) =>
+          (p.commands ?? [])
+            .filter((c) => commandVersion(p.id, c.id) != null)
+            .map((c) => ({ projectId: p.id, commandId: c.id })),
+        )
+      : [...authorized.values()].map(({ projectId, commandId }) => ({ projectId, commandId }));
     return {
       enabled: mcpEnabled,
       listening: mcpEnabled,
-      authorized: [...authorized.values()].map(({ projectId, commandId }) => ({ projectId, commandId })),
+      allowAll: mcpAllowAll,
+      authorized: authList,
     };
   }
 
@@ -438,11 +473,42 @@ function createMockImpl() {
       mcpEnabled = enabled;
       return emitMcpStatus();
     },
+    async mcpSetAllowAll(allowAll) {
+      mcpAllowAll = allowAll;
+      authorized.clear();
+      return emitMcpStatus();
+    },
+    async mcpSetGrants(allowAll, commands) {
+      mcpAllowAll = allowAll;
+      authorized.clear();
+      if (!allowAll) {
+        for (const { projectId, commandId } of commands ?? []) {
+          const version = commandVersion(projectId, commandId);
+          if (version == null) throw new Error("存在无法授权的无效命令");
+          authorized.set(JSON.stringify([projectId, commandId]), { projectId, commandId, version });
+        }
+      }
+      return emitMcpStatus();
+    },
     async mcpSetCommandAllowed(projectId, commandId, allowed) {
       const key = JSON.stringify([projectId, commandId]);
-      if (allowed) {
+      if (mcpAllowAll) {
+        if (!allowed) {
+          mcpAllowAll = false;
+          authorized.clear();
+          for (const p of config.projects ?? []) {
+            for (const c of p.commands ?? []) {
+              if (p.id === projectId && c.id === commandId) continue;
+              const version = commandVersion(p.id, c.id);
+              if (version != null) {
+                authorized.set(JSON.stringify([p.id, c.id]), { projectId: p.id, commandId: c.id, version });
+              }
+            }
+          }
+        }
+      } else if (allowed) {
         const version = commandVersion(projectId, commandId);
-        if (version == null) throw new Error("仅可授权已保存的非流水线命令");
+        if (version == null) throw new Error("仅可授权已保存的有效命令");
         authorized.set(key, { projectId, commandId, version });
       } else {
         authorized.delete(key);
@@ -493,6 +559,12 @@ function createMockImpl() {
     async onConfigChanged(cb) {
       // 浏览器预览中配置由本地 mock 持有,不会出现外部变更。
       return subscribe(configChangedSubs, cb);
+    },
+    async onScenarioStarted(cb) {
+      return subscribe(scenarioStartedSubs, cb);
+    },
+    async onScenarioStopped(cb) {
+      return subscribe(scenarioStoppedSubs, cb);
     },
     async onProcErrorAlert(cb) {
       // 浏览器预览可显式派发同名 CustomEvent 验证提醒；随机模拟日志不会触发它。
