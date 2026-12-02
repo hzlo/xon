@@ -299,6 +299,9 @@ export async function initStore() {
   await Promise.all([subscribe(api.onProcExit(recordExit)), subscribe(api.onProcLog(queueLog))]);
   await Promise.all([
     subscribe(api.onProcStarted((info) => registerRun(info))),
+    subscribe(api.onConfigChanged(() => {
+      reloadConfig().catch((err) => notify(`同步 MCP 配置变更失败：${err?.message || err}`));
+    })),
     subscribe(api.onProcErrorAlert(({ commandName, count, summary }) => {
       const detail = count > 1 ? `有 ${count} 个不同错误` : "发生错误";
       notify(`命令「${commandName}」${detail}：${summary}`);
@@ -343,6 +346,33 @@ export async function initStore() {
   await runningSnapshot;
   store.loaded.value = true;
   if (config) selectFirstCommand();
+}
+
+/**
+ * 配置被外部(MCP 创建项目/命令)修改后的热重载:以磁盘为准整体替换,
+ * 300ms 防抖窗口内未落盘的本地编辑会被磁盘版本覆盖。
+ */
+async function reloadConfig() {
+  return enqueueConfigOp(async () => {
+    let config = null;
+    try {
+      config = await api.loadConfig();
+    } catch (err) {
+      const message = String(err?.message || err || "未知错误");
+      notify(`配置重载失败: ${message}`);
+      return;
+    }
+    const { projects, migrated } = flattenLegacyGroups(config);
+    store.config.version = config.version ?? 1;
+    store.config.groups = [];
+    store.config.projects = projects;
+    store.config.scenarios = config.scenarios ?? [];
+    store.config.settings = { ...DEFAULT_SETTINGS, ...(config.settings ?? {}) };
+    applySettings(store.config.settings);
+    store.loadError.value = null;
+    configReady = true;
+    if (migrated) persist();
+  });
 }
 
 // ---------------------------------------------------------------- 持久化

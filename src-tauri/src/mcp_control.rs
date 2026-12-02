@@ -10,12 +10,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::JoinHandle;
 
 use super::{
-    data_dir, list_running_core, load_config,
+    data_dir, list_running_core, load_config, sync_command_alerts, write_config,
     mcp_logs::LogHistory,
     mcp_pipe,
     mcp_wire::{Reply, Request},
-    prepare_stop, start_process_core, stop_process_core, AppConfig, Group, ProcessRegistry,
-    Project, RunIdentity, StartRequest, EXIT_CLEANUP_DONE,
+    prepare_stop, start_process_core, stop_process_core, AppConfig, CommandSpec, Group,
+    ProcessRegistry, Project, RunIdentity, StartRequest, EXIT_CLEANUP_DONE,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -392,10 +392,49 @@ fn value(data: impl Serialize) -> Reply {
     serde_json::to_value(data).map_err(|e| format!("无法编码 MCP 结果: {e}"))
 }
 
+/// MCP 生成配置 ID;与前端 genId 风格无需一致,只保证唯一。
+fn gen_id(prefix: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{prefix}-{ts:x}-{seq:x}")
+}
+
+fn find_project_mut(config: &mut AppConfig, project_id: &str) -> Option<&mut Project> {
+    fn walk_groups<'a>(groups: &'a mut [Group], id: &str) -> Option<&'a mut Project> {
+        for group in groups {
+            if let Some(p) = group.projects.iter_mut().find(|p| p.id == id) {
+                return Some(p);
+            }
+            if let Some(p) = walk_groups(&mut group.groups, id) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    if let Some(p) = config.projects.iter_mut().find(|p| p.id == project_id) {
+        return Some(p);
+    }
+    walk_groups(&mut config.groups, project_id)
+}
+
+/// MCP 侧配置写入:走与 UI 保存相同的落盘函数,随后广播 config:changed 让界面重载。
+fn commit_mcp_config(app: &AppHandle, registry: &ProcessRegistry, config: &AppConfig) -> Result<(), String> {
+    write_config(config)?;
+    sync_command_alerts(config, registry);
+    let _ = app.emit("config:changed", ());
+    Ok(())
+}
+
 async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
     let control = app.state::<McpControl>();
     let registry = app.state::<ProcessRegistry>();
-    let target = {
+    let mut config = load_config()?;
+    // 克隆授权快照后立即释放锁,避免创建分支里再入 McpControl 的互斥锁。
+    let grants: Vec<_> = {
         let state = control.state.lock().unwrap();
         if state.closing
             || !state.policy.enabled
@@ -405,71 +444,141 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
             return Err("本机 MCP 未启用或 XON 正在退出".into());
         }
         control.check_profile()?;
-        let config = load_config()?;
-        let grants: Vec<_> = state
+        state
             .policy
             .grants
             .iter()
             .filter(|grant| grant.matches_config(&config))
-            .collect();
-        let allowed = |identity: &RunIdentity| {
-            grants.iter().any(|grant| {
-                grant.has_key(&identity.project_id, &identity.command_id)
-                    && grant.fingerprint == identity.fingerprint
-            })
-        };
-        match request {
-            Request::ListProjects => {
-                let projects: Vec<_> = projects(&config)
-                    .into_iter()
-                    .filter_map(|project| {
-                        let commands: Vec<_> = project
-                            .commands
-                            .iter()
-                            .filter(|command| {
-                                grants
-                                    .iter()
-                                    .any(|grant| grant.has_key(&project.id, &command.id))
-                            })
-                            .map(|command| json!({ "commandId": command.id, "name": command.name }))
-                            .collect();
-                        (!commands.is_empty()).then(|| {
-                            json!({
-                                "projectId": project.id, "name": project.name, "commands": commands,
-                            })
+            .cloned()
+            .collect()
+    };
+    let allowed = |identity: &RunIdentity| {
+        grants.iter().any(|grant| {
+            grant.has_key(&identity.project_id, &identity.command_id)
+                && grant.fingerprint == identity.fingerprint
+        })
+    };
+    match request {
+        Request::ListProjects => {
+            let projects: Vec<_> = projects(&config)
+                .into_iter()
+                .filter_map(|project| {
+                    let commands: Vec<_> = project
+                        .commands
+                        .iter()
+                        .filter(|command| {
+                            grants
+                                .iter()
+                                .any(|grant| grant.has_key(&project.id, &command.id))
+                        })
+                        .map(|command| json!({ "commandId": command.id, "name": command.name }))
+                        .collect();
+                    (!commands.is_empty()).then(|| {
+                        json!({
+                            "projectId": project.id, "name": project.name, "commands": commands,
                         })
                     })
-                    .collect();
-                return Ok(json!({"projects": projects}));
-            }
-            Request::ListRunning => {
-                return Ok(json!({"running": list_running_core(&registry, allowed)}))
-            }
-            Request::Start {
-                project_id,
-                command_id,
-            } => {
-                if !grants
-                    .iter()
-                    .any(|grant| grant.has_key(&project_id, &command_id))
-                {
-                    return Err("未授权此命令；请在 XON 中对当前已保存版本授权".into());
-                }
-                let req = saved_request(&config, &project_id, &command_id)?;
-                return value(start_process_core(app, &registry, req)?);
-            }
-            Request::GetLogs {
-                run_id,
-                cursor,
-                limit,
-            } => {
-                return value(
-                    app.state::<LogHistory>()
-                        .page(&run_id, cursor, limit, allowed)?,
-                );
-            }
-            Request::Stop { run_id } => prepare_stop(&registry, &run_id, allowed)?,
+                })
+                .collect();
+            return Ok(json!({"projects": projects}));
         }
+        Request::ListRunning => {
+            return Ok(json!({"running": list_running_core(&registry, allowed)}))
+        }
+        Request::Start {
+            project_id,
+            command_id,
+        } => {
+            if !grants
+                .iter()
+                .any(|grant| grant.has_key(&project_id, &command_id))
+            {
+                return Err("未授权此命令；请在 XON 中对当前已保存版本授权".into());
+            }
+            let req = saved_request(&config, &project_id, &command_id)?;
+            return value(start_process_core(app, &registry, req)?);
+        }
+        Request::GetLogs {
+            run_id,
+            cursor,
+            limit,
+        } => {
+            return value(
+                app.state::<LogHistory>()
+                    .page(&run_id, cursor, limit, allowed)?,
+            );
+        }
+        Request::CreateProject { name, dir } => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err("项目名称不能为空".into());
+            }
+            let id = gen_id("p");
+            config.projects.push(Project {
+                id: id.clone(),
+                name: name.to_owned(),
+                dir: dir.trim().to_owned(),
+                save_dir: String::new(),
+                ssh_host: String::new(),
+                git_tunnel: String::new(),
+                remote_save_dir: String::new(),
+                remote_public_url: String::new(),
+                collapsed: false,
+                commands: Vec::new(),
+            });
+            commit_mcp_config(app, &registry, &config)?;
+            return Ok(json!({ "projectId": id }));
+        }
+        Request::CreateCommand {
+            project_id,
+            name,
+            cmd,
+            stop_cmd,
+            shell,
+            cwd,
+            kind,
+        } => {
+            let name = name.trim();
+            let cmd = cmd.trim();
+            if name.is_empty() {
+                return Err("命令名称不能为空".into());
+            }
+            if cmd.is_empty() {
+                return Err("命令内容不能为空".into());
+            }
+            let kind = kind.trim();
+            if !matches!(kind, "" | "service" | "task") {
+                return Err("MCP 暂不支持创建流水线命令".into());
+            }
+            let shell = if shell.is_empty() {
+                "cmd".to_owned()
+            } else {
+                shell.to_lowercase()
+            };
+            if !matches!(shell.as_str(), "cmd" | "powershell") {
+                return Err("shell 仅支持 cmd 或 powershell".into());
+            }
+            let Some(project) = find_project_mut(&mut config, &project_id) else {
+                return Err("未找到已保存的项目".into());
+            };
+            let id = gen_id("c");
+            project.commands.push(CommandSpec {
+                id: id.clone(),
+                name: name.to_owned(),
+                cmd: cmd.to_owned(),
+                stop_cmd: stop_cmd.trim().to_owned(),
+                shell,
+                cwd: cwd.trim().to_owned(),
+                env: Default::default(),
+                notify_on_error: false,
+                kind: kind.to_owned(),
+                pipeline: None,
+            });
+            drop(project);
+            commit_mcp_config(app, &registry, &config)?;
+            return Ok(json!({ "projectId": project_id, "commandId": id }));
+        }
+        Request::Stop { run_id } => prepare_stop(&registry, &run_id, allowed)?,
     };
     let target = target.ok_or("未找到可停止的运行实例，或该实例已退出")?;
     let stopped = stop_process_core(target).await?;

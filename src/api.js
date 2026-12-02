@@ -201,6 +201,15 @@ export function onMcpStatus(cb) {
   return impl.onMcpStatus(cb);
 }
 
+/**
+ * 订阅配置外部变更(MCP 创建项目/命令后后端广播);收到后应重新拉取 loadConfig。
+ * @param {() => void} cb
+ * @returns {Promise<() => void>} unlisten
+ */
+export function onConfigChanged(cb) {
+  return impl.onConfigChanged(cb);
+}
+
 // ---------------------------------------------------------------- Tauri 实现
 
 const tauriImpl = {
@@ -251,6 +260,7 @@ const tauriImpl = {
   mcpSetCommandAllowed: (projectId, commandId, allowed) =>
     invoke("mcp_set_command_allowed", { projectId, commandId, allowed }),
   onMcpStatus: (cb) => listen("mcp:status", (e) => cb(e.payload)),
+  onConfigChanged: (cb) => listen("config:changed", () => cb()),
 };
 
 // ---------------------------------------------------------------- 浏览器 mock
@@ -260,6 +270,7 @@ function createMockImpl() {
   const logSubs = new Set();
   const exitSubs = new Set();
   const mcpStatusSubs = new Set();
+  const configChangedSubs = new Set();
   const running = new Map(); // runId -> { info, timer }
   let nextPid = 48120;
   let nextRunId = 1;
@@ -478,6 +489,10 @@ function createMockImpl() {
     },
     async onMcpStatus(cb) {
       return subscribe(mcpStatusSubs, cb);
+    },
+    async onConfigChanged(cb) {
+      // 浏览器预览中配置由本地 mock 持有,不会出现外部变更。
+      return subscribe(configChangedSubs, cb);
     },
     async onProcErrorAlert(cb) {
       // 浏览器预览可显式派发同名 CustomEvent 验证提醒；随机模拟日志不会触发它。

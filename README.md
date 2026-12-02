@@ -113,7 +113,7 @@ npm run tauri build
 }
 ```
 
-客户端通过 stdio 与 `xon-mcp.exe` 通信，桥接程序通过仅当前 Windows 用户可访问的本机命名管道连接 XON。没有 HTTP 接口，桥也不读取或修改 `data.json`。MCP 只认已保存的配置；在 XON 里修改实际执行内容后，需要重新授权。
+客户端通过 stdio 与 `xon-mcp.exe` 通信，桥接程序通过仅当前 Windows 用户可访问的本机命名管道连接 XON。没有 HTTP 接口。MCP 只认已保存的配置；在 XON 里修改实际执行内容后，需要重新授权。
 
 | 工具 | 用途 |
 | :--- | :--- |
@@ -122,8 +122,10 @@ npm run tauri build
 | `start` | 传入 `projectId` 和 `commandId`，启动已授权的本地命令。 |
 | `stop` | 传入 `runId`，停止对应的运行实例。 |
 | `get_logs` | 传入 `runId` 读取最近日志；下次把返回的 `nextCursor` 作为 `cursor` 继续读取。日志只在 XON 内存中短期保留。 |
+| `create_project` | 创建项目（`name` 必填、`dir` 可选），返回项目 ID，XON 界面即时同步。 |
+| `create_command` | 在已有项目下创建本地命令（`projectId`、`name`、`cmd` 必填，可选 `stopCmd`、`shell`、`cwd`、`kind`）。 |
 
-首版仅提供以上五项工具，不支持 pipeline、重启或写入配置。
+共提供以上七项工具。MCP 创建的命令**默认未授权**，需在 XON「授权管理」中勾选后 AI 才能运行它；不支持 pipeline 类命令、重启或删除配置。
 
 ---
 

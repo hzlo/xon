@@ -232,8 +232,10 @@ const LIST_RUNNING: &str = "list_running";
 const START: &str = "start";
 const STOP: &str = "stop";
 const GET_LOGS: &str = "get_logs";
+const CREATE_PROJECT: &str = "create_project";
+const CREATE_COMMAND: &str = "create_command";
 
-fn tools() -> [Value; 5] {
+fn tools() -> [Value; 7] {
     fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
         json!({
             "name": name, "description": description,
@@ -256,6 +258,18 @@ fn tools() -> [Value; 5] {
             "cursor": { "type": "integer", "minimum": 0, "maximum": u64::MAX },
             "limit": { "type": "integer", "minimum": 0, "maximum": usize::MAX }
         }), &["runId"]),
+        tool(CREATE_PROJECT, "Create an XON project. The AI cannot run commands until the user grants them in XON.", json!({
+            "name": { "type": "string" }, "dir": { "type": "string" }
+        }), &["name"]),
+        tool(CREATE_COMMAND, "Create a local command under an existing XON project. It stays unauthorized until the user grants it in XON.", json!({
+            "projectId": { "type": "string" },
+            "name": { "type": "string" },
+            "cmd": { "type": "string" },
+            "stopCmd": { "type": "string" },
+            "shell": { "type": "string", "enum": ["cmd", "powershell"] },
+            "cwd": { "type": "string" },
+            "kind": { "type": "string", "enum": ["service", "task"] }
+        }), &["projectId", "name", "cmd"]),
     ]
 }
 
@@ -287,6 +301,30 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
         limit: Option<usize>,
     }
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CreateProjectArgs {
+        name: String,
+        #[serde(default)]
+        dir: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CreateCommandArgs {
+        project_id: String,
+        name: String,
+        cmd: String,
+        #[serde(default)]
+        stop_cmd: String,
+        #[serde(default)]
+        shell: String,
+        #[serde(default)]
+        cwd: String,
+        #[serde(default)]
+        kind: String,
+    }
+
     Ok(match name {
         LIST_PROJECTS => {
             object::<NoArgs>(raw)?;
@@ -307,6 +345,14 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
         GET_LOGS => {
             let LogsArgs { run_id, cursor, limit } = object(raw)?;
             Request::GetLogs { run_id, cursor, limit }
+        }
+        CREATE_PROJECT => {
+            let CreateProjectArgs { name, dir } = object(raw)?;
+            Request::CreateProject { name, dir }
+        }
+        CREATE_COMMAND => {
+            let CreateCommandArgs { project_id, name, cmd, stop_cmd, shell, cwd, kind } = object(raw)?;
+            Request::CreateCommand { project_id, name, cmd, stop_cmd, shell, cwd, kind }
         }
         _ => return Err("Unknown XON MCP tool".into()),
     })
