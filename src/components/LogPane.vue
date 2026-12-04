@@ -1,6 +1,8 @@
 <script setup>
 // 右侧终端面板:多标签(Tabs)+ 高密度日志查看器 + 底部轻量状态栏
 import {
+  ArrowLeft,
+  ArrowRight,
   CheckSquare,
   Copy,
   Eraser,
@@ -8,10 +10,12 @@ import {
   FolderOutput,
   Play,
   Pause,
+  Power,
   RotateCw,
   Search,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-vue-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
@@ -275,10 +279,11 @@ function ansiOf(line) {
 
 // ---- 标签页 (Tabs) ----
 const openTabs = ref([]);
+const tabsListRef = ref(null);
 
 watch(
   () => [selKey.value, activeRun.value?.commandName],
-  ([key, runName]) => {
+  async ([key, runName]) => {
     if (!key) return;
     const found = locateCommand(key);
     if (!found && !runName) return;
@@ -290,6 +295,9 @@ watch(
         cmd: found?.command.cmd ?? "",
       });
     }
+    await nextTick();
+    const activeEl = tabsListRef.value?.querySelector(".tab-item.active");
+    activeEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
   },
   { immediate: true },
 );
@@ -298,20 +306,64 @@ function selectTab(key) {
   selectCommand(key);
 }
 
-function closeTab(key, e) {
-  e.stopPropagation();
-  const idx = openTabs.value.findIndex((t) => t.key === key);
-  if (idx >= 0) {
-    openTabs.value.splice(idx, 1);
-    if (store.selectedKey.value === key) {
-      if (openTabs.value.length > 0) {
-        selectCommand(openTabs.value[Math.max(0, idx - 1)].key);
-      } else {
-        selectCommand(null);
-        selectFirstCommand();
-      }
-    }
+function onTabsWheel(e) {
+  const el = tabsListRef.value;
+  if (!el) return;
+  if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+    el.scrollLeft += e.deltaY;
+  } else {
+    el.scrollLeft += e.deltaX;
   }
+}
+
+function applyClosedSelection(fallbackKey = null) {
+  if (openTabs.value.length === 0) {
+    selectCommand(null);
+    return;
+  }
+  if (!openTabs.value.some((t) => t.key === store.selectedKey.value)) {
+    selectCommand(fallbackKey ?? openTabs.value[0].key);
+  }
+}
+
+function closeTab(key, e) {
+  e?.stopPropagation();
+  const idx = openTabs.value.findIndex((t) => t.key === key);
+  if (idx < 0) return;
+  openTabs.value.splice(idx, 1);
+  if (store.selectedKey.value === key) {
+    const next = openTabs.value[Math.max(0, idx - 1)]?.key ?? null;
+    applyClosedSelection(next);
+  }
+}
+
+function closeOtherTabs(key) {
+  openTabs.value = openTabs.value.filter((t) => t.key === key);
+  applyClosedSelection(key);
+}
+
+function closeTabsToLeft(key) {
+  const idx = openTabs.value.findIndex((t) => t.key === key);
+  if (idx <= 0) return;
+  openTabs.value.splice(0, idx);
+  applyClosedSelection(key);
+}
+
+function closeTabsToRight(key) {
+  const idx = openTabs.value.findIndex((t) => t.key === key);
+  if (idx < 0 || idx >= openTabs.value.length - 1) return;
+  openTabs.value.splice(idx + 1);
+  applyClosedSelection(key);
+}
+
+function closeExitedTabs() {
+  openTabs.value = openTabs.value.filter((t) => !!runningOf(t.key));
+  applyClosedSelection();
+}
+
+function closeAllTabs() {
+  openTabs.value = [];
+  selectCommand(null);
 }
 
 function tabStatus(key) {
@@ -514,36 +566,114 @@ function onLogContextMenu(e) {
     items,
   };
 }
+
+function onTabContextMenu(e, tab) {
+  const idx = openTabs.value.findIndex((t) => t.key === tab.key);
+  const hasExited = openTabs.value.some((t) => !runningOf(t.key));
+  const items = [
+    {
+      label: "关闭选项卡",
+      icon: X,
+      action: () => closeTab(tab.key),
+    },
+    {
+      label: "关闭其他选项卡",
+      icon: CheckSquare,
+      disabled: openTabs.value.length <= 1,
+      action: () => closeOtherTabs(tab.key),
+    },
+    {
+      label: "关闭左侧选项卡",
+      icon: ArrowLeft,
+      disabled: idx <= 0,
+      action: () => closeTabsToLeft(tab.key),
+    },
+    {
+      label: "关闭右侧选项卡",
+      icon: ArrowRight,
+      disabled: idx < 0 || idx >= openTabs.value.length - 1,
+      action: () => closeTabsToRight(tab.key),
+    },
+    { divider: true },
+    {
+      label: "关闭已退出选项卡",
+      icon: Power,
+      disabled: !hasExited,
+      action: closeExitedTabs,
+    },
+    {
+      label: "关闭全部选项卡",
+      icon: Trash2,
+      danger: true,
+      disabled: openTabs.value.length === 0,
+      action: closeAllTabs,
+    },
+  ];
+  contextMenu.value = {
+    visible: true,
+    x: e.clientX,
+    y: e.clientY,
+    items,
+  };
+}
+
+function onTabsBarContextMenu(e) {
+  if (openTabs.value.length === 0) return;
+  const hasExited = openTabs.value.some((t) => !runningOf(t.key));
+  contextMenu.value = {
+    visible: true,
+    x: e.clientX,
+    y: e.clientY,
+    items: [
+      {
+        label: "关闭已退出选项卡",
+        icon: Power,
+        disabled: !hasExited,
+        action: closeExitedTabs,
+      },
+      {
+        label: "关闭全部选项卡",
+        icon: Trash2,
+        danger: true,
+        action: closeAllTabs,
+      },
+    ],
+  };
+}
 </script>
 
 <template>
   <section class="logpane" aria-label="日志面板">
     <!-- 顶部多标签栏 (Tabs Bar) -->
-    <div class="tabs-header">
-      <div class="tabs-list">
+    <div class="tabs-header" @contextmenu.prevent="onTabsBarContextMenu">
+      <div ref="tabsListRef" class="tabs-list" @wheel.prevent="onTabsWheel">
         <div
           v-for="tab in openTabs"
           :key="tab.key"
           class="tab-item"
           :class="{ active: tab.key === store.selectedKey.value }"
           @click="selectTab(tab.key)"
+          @auxclick.middle.prevent="closeTab(tab.key, $event)"
+          @contextmenu.prevent.stop="onTabContextMenu($event, tab)"
         >
           <span class="tab-dot" :class="tabStatus(tab.key)"></span>
           <span class="tab-name">{{ tab.name }}</span>
           <span v-if="portOf(tab.cmd)" class="tab-port">{{ portOf(tab.cmd) }}</span>
           <button
-            v-if="openTabs.length > 1"
             class="tab-close"
-            title="关闭标签页"
+            title="关闭选项卡"
             @click="closeTab(tab.key, $event)"
           >
             <X />
           </button>
         </div>
       </div>
+    </div>
 
-      <!-- 右侧快速控制项 -->
-      <div v-if="sel || activeRun" class="tab-controls">
+    <!-- 日志流主体 -->
+    <div class="log-body" @contextmenu.prevent="onLogContextMenu">
+      <!-- 悬浮快速操作区 -->
+      <div v-if="sel || activeRun" class="log-floating-controls" @contextmenu.stop>
         <div class="log-search-wrap">
           <Search class="search-mini-icon" />
           <input
@@ -607,10 +737,6 @@ function onLogContextMenu(e) {
           <Play v-else />
         </button>
       </div>
-    </div>
-
-    <!-- 日志流主体 -->
-    <div class="log-body" @contextmenu.prevent="onLogContextMenu">
       <div
         v-if="sel || activeRun"
         ref="bodyRef"
@@ -732,25 +858,44 @@ function onLogContextMenu(e) {
 .tabs-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   height: 35px;
   background: var(--color-card);
   border-bottom: 1px solid var(--color-divider);
-  padding: 0 8px;
+  padding: 0 4px 0 0;
   box-sizing: border-box;
   flex: none;
 }
 
 .tabs-list {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: stretch;
   height: 100%;
   gap: 2px;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(216, 222, 233, 0.24) transparent;
+}
+.tabs-list::-webkit-scrollbar {
+  height: 3px;
+}
+.tabs-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.tabs-list::-webkit-scrollbar-thumb {
+  background: rgba(216, 222, 233, 0.24);
+  border: none;
+  border-radius: 999px;
+}
+.tabs-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(216, 222, 233, 0.45);
 }
 
 .tab-item {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   padding: 0 10px;
@@ -822,10 +967,32 @@ function onLogContextMenu(e) {
   color: var(--color-foreground);
 }
 
-.tab-controls {
+.log-floating-controls {
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 20;
   display: flex;
   align-items: center;
   gap: var(--space-xs);
+  padding: 4px 6px;
+  background: rgba(59, 66, 82, 0.9);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.log-floating-controls:hover,
+.log-floating-controls:focus-within {
+  background: var(--color-card);
+  border-color: rgba(136, 192, 208, 0.45);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .log-floating-controls {
+    background: var(--color-card);
+    backdrop-filter: none;
+  }
 }
 
 .log-search-wrap {
