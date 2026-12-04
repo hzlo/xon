@@ -8,6 +8,8 @@ import {
   Eraser,
   ExternalLink,
   FolderOutput,
+  Layers,
+  Network,
   Play,
   Pause,
   Power,
@@ -19,15 +21,17 @@ import {
   X,
 } from "lucide-vue-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { openBrowserUrl, openDirInExplorer } from "../api.js";
+import { inspectPort, killPortProcess, openBrowserUrl, openDirInExplorer } from "../api.js";
 import ContextMenu from "./ContextMenu.vue";
 import {
   clearLog,
+  confirmAction,
   effectiveSaveDir,
   formatDuration,
   formatTime,
   locateCommand,
   notify,
+  portsOfKey,
   restartCommand,
   runningOf,
   selectCommand,
@@ -282,16 +286,16 @@ const openTabs = ref([]);
 const tabsListRef = ref(null);
 
 watch(
-  () => [selKey.value, activeRun.value?.commandName],
+  () => [selKey.value, activeRun.value?.runId],
   async ([key, runName]) => {
     if (!key) return;
     const found = locateCommand(key);
-    if (!found && !runName) return;
+    if (!found && !runName && !activeRun.value?.commandName) return;
     const exists = openTabs.value.find((t) => t.key === key);
     if (!exists) {
       openTabs.value.push({
         key,
-        name: found?.command.name ?? runName,
+        name: found?.command.name ?? activeRun.value?.commandName ?? runName,
         cmd: found?.command.cmd ?? "",
       });
     }
@@ -303,6 +307,7 @@ watch(
 );
 
 function selectTab(key) {
+  aggregateMode.value = false;
   selectCommand(key);
 }
 
@@ -378,6 +383,181 @@ function portOf(cmd) {
   const m = cmd.match(/(?:--port[=\s]|:|-p\s+|PORT=|port=)(\d{2,5})/i);
   if (m) return `:${m[1]}`;
   return "";
+}
+
+function tabPortLabel(tab) {
+  const live = portsOfKey(tab.key);
+  if (live.length > 0) {
+    return live.length > 1 ? `:${live[0]}+${live.length - 1}` : `:${live[0]}`;
+  }
+  return portOf(tab.cmd);
+}
+
+const activeLivePorts = computed(() => {
+  if (!activeRun.value) return [];
+  return store.portsByRun.get(activeRun.value.runId) ?? [];
+});
+
+const footerPortItems = computed(() => {
+  if (activeLivePorts.value.length > 0) {
+    return activeLivePorts.value.map((p) => ({ port: String(p), live: true }));
+  }
+  const m = sel.value?.command.cmd?.match(/(?:--port[=\s]|:|-p\s+|PORT=|port=)(\d{2,5})/i);
+  return m ? [{ port: m[1], live: false }] : [];
+});
+
+// ---- 跨服务联合搜索与时间线 ----
+const AGG_MAX_RENDER = 500;
+const aggregateMode = ref(false);
+const aggQuery = ref("");
+const aggScope = ref("all"); // all | running
+const aggLevel = ref("all"); // all | err | error
+const aggSort = ref("desc"); // desc | asc
+
+function toggleAggregateMode() {
+  aggregateMode.value = !aggregateMode.value;
+}
+
+const aggregateStats = computed(() => {
+  if (!aggregateMode.value) return { rows: [], totalMatched: 0, sessionCount: 0 };
+  const runsMap = new Map();
+  for (const [runId, entry] of store.running.entries()) {
+    runsMap.set(runId, { ...entry, isRunning: true });
+  }
+  if (aggScope.value === "all") {
+    for (const entry of store.lastRunByCommand.values()) {
+      if (!runsMap.has(entry.runId)) {
+        runsMap.set(entry.runId, { ...entry, isRunning: false });
+      }
+    }
+  }
+
+  const q = aggQuery.value.trim().toLowerCase();
+  const matched = [];
+  let sessionCount = 0;
+
+  for (const [runId, entry] of runsMap.entries()) {
+    const buf = store.logs.get(runId);
+    if (!buf || buf.length === 0) continue;
+    sessionCount += 1;
+    const loc = locateCommand(entry.key);
+    const projectName = loc?.project?.name ?? "";
+    const commandName = loc?.command?.name ?? entry.commandName;
+
+    for (const line of buf) {
+      if (line.stream === "sys") continue;
+      if (aggLevel.value === "err" && line.stream !== "err") continue;
+      const ansi = ansiOf(line);
+      if (aggLevel.value === "error" && ansi.lineClass !== "is-error") continue;
+      if (q) {
+        const hitText = ansi.plain.toLowerCase().includes(q);
+        const hitService =
+          commandName.toLowerCase().includes(q) || projectName.toLowerCase().includes(q);
+        if (!hitText && !hitService) continue;
+      }
+      matched.push({
+        id: line.id,
+        runId,
+        key: entry.key,
+        projectName,
+        commandName,
+        isRunning: entry.isRunning,
+        line,
+        ansi,
+        ts: line.ts,
+      });
+    }
+  }
+
+  matched.sort((a, b) => {
+    const diff = a.ts - b.ts || a.id - b.id;
+    return aggSort.value === "asc" ? diff : -diff;
+  });
+
+  return {
+    rows: matched.slice(0, AGG_MAX_RENDER),
+    totalMatched: matched.length,
+    sessionCount,
+  };
+});
+
+function jumpToAggregateLine(item) {
+  aggregateMode.value = false;
+  selectCommand(item.key, item.runId);
+}
+
+// ---- 端口排查与占用清理弹窗 ----
+const portModalOpen = ref(false);
+const portInput = ref("8080");
+const portChecking = ref(false);
+const portCheckedPort = ref(null);
+const portOccupants = ref([]);
+const portError = ref("");
+
+const activePortRuns = computed(() => {
+  const list = [];
+  for (const [runId, ports] of store.portsByRun.entries()) {
+    if (!ports || ports.length === 0) continue;
+    const entry = store.running.get(runId);
+    if (!entry) continue;
+    const loc = locateCommand(entry.key);
+    list.push({
+      runId,
+      key: entry.key,
+      pid: entry.pid,
+      projectName: loc?.project?.name ?? "",
+      commandName: loc?.command?.name ?? entry.commandName,
+      ports,
+    });
+  }
+  return list;
+});
+
+function openPortModal(presetPort = "") {
+  if (presetPort) portInput.value = String(presetPort);
+  portModalOpen.value = true;
+  portError.value = "";
+  if (presetPort) {
+    void checkPortInput();
+  }
+}
+
+async function checkPortInput() {
+  const port = Number(String(portInput.value).trim());
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    portError.value = "请输入 1 到 65535 之间的有效端口号";
+    return;
+  }
+  portChecking.value = true;
+  portError.value = "";
+  try {
+    portOccupants.value = await inspectPort(port);
+    portCheckedPort.value = port;
+  } catch (err) {
+    portError.value = String(err?.message || err);
+  } finally {
+    portChecking.value = false;
+  }
+}
+
+async function onKillOccupant(occ) {
+  if (occ.managedByXon) {
+    if (occ.runId) await stopRun(occ.runId);
+    await checkPortInput();
+    return;
+  }
+  const ok = await confirmAction(
+    `确定结束占用端口 ${occ.port} 的外部进程「${occ.processName}」(PID ${occ.pid})?`,
+    { title: "结束占用进程", danger: true },
+  );
+  if (!ok) return;
+  try {
+    await killPortProcess(occ.port, occ.pid);
+    notify(`已结束进程 ${occ.processName} (PID ${occ.pid})`);
+    await checkPortInput();
+  } catch (err) {
+    portError.value = String(err?.message || err);
+  }
 }
 
 // ---- 搜索与筛选 ----
@@ -651,14 +831,14 @@ function onTabsBarContextMenu(e) {
           v-for="tab in openTabs"
           :key="tab.key"
           class="tab-item"
-          :class="{ active: tab.key === store.selectedKey.value }"
+          :class="{ active: !aggregateMode && tab.key === store.selectedKey.value }"
           @click="selectTab(tab.key)"
           @auxclick.middle.prevent="closeTab(tab.key, $event)"
           @contextmenu.prevent.stop="onTabContextMenu($event, tab)"
         >
           <span class="tab-dot" :class="tabStatus(tab.key)"></span>
           <span class="tab-name">{{ tab.name }}</span>
-          <span v-if="portOf(tab.cmd)" class="tab-port">{{ portOf(tab.cmd) }}</span>
+          <span v-if="tabPortLabel(tab)" class="tab-port">{{ tabPortLabel(tab) }}</span>
           <button
             class="tab-close"
             title="关闭选项卡"
@@ -668,10 +848,107 @@ function onTabsBarContextMenu(e) {
           </button>
         </div>
       </div>
+
+      <div class="tabs-tools">
+        <button
+          class="tabs-tool-btn"
+          :class="{ active: aggregateMode }"
+          title="跨所有服务联合搜索与时间线查看"
+          @click="toggleAggregateMode"
+        >
+          <Layers class="tool-btn-icon" />
+          <span>聚合日志</span>
+        </button>
+        <button
+          class="tabs-tool-btn"
+          :class="{ active: portModalOpen }"
+          title="查看本机服务监听端口或清理占用进程"
+          @click="openPortModal(activeLivePorts[0] ?? '')"
+        >
+          <Network class="tool-btn-icon" />
+          <span>端口排查</span>
+        </button>
+      </div>
     </div>
 
-    <!-- 日志流主体 -->
-    <div class="log-body" @contextmenu.prevent="onLogContextMenu">
+    <!-- 跨服务聚合日志视图 -->
+    <div v-if="aggregateMode" class="agg-pane">
+      <div class="agg-toolbar">
+        <div class="agg-search-box">
+          <Search class="search-mini-icon" />
+          <input
+            v-model="aggQuery"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="跨服务搜索关键词、服务名或 traceId…"
+            class="agg-search-input"
+          />
+          <button v-if="aggQuery" class="search-mini-clear" @click="aggQuery = ''">×</button>
+        </div>
+
+        <select v-model="aggScope" class="select-mini" aria-label="日志会话范围">
+          <option value="all">全部缓存会话</option>
+          <option value="running">仅运行中服务</option>
+        </select>
+
+        <select v-model="aggLevel" class="select-mini" aria-label="日志级别过滤">
+          <option value="all">全部级别</option>
+          <option value="err">仅 stderr</option>
+          <option value="error">仅错误行</option>
+        </select>
+
+        <select v-model="aggSort" class="select-mini" aria-label="时间排序">
+          <option value="desc">最新优先</option>
+          <option value="asc">时间正序</option>
+        </select>
+
+        <span class="agg-count">
+          {{ aggregateStats.totalMatched }} 条命中 ({{ aggregateStats.sessionCount }} 个会话)
+        </span>
+
+        <button class="btn-ghost btn-sm agg-close-btn" @click="aggregateMode = false">返回单标签</button>
+      </div>
+
+      <div class="log-viewer agg-viewer">
+        <div
+          v-for="item in aggregateStats.rows"
+          :key="`${item.runId}-${item.id}`"
+          class="log-line agg-line"
+          :class="item.ansi.lineClass"
+          title="点击跳转到该服务日志"
+          @click="jumpToAggregateLine(item)"
+        >
+          <span class="log-ts">{{ formatTime(item.ts) }}</span>
+          <span class="agg-svc-tag" :class="{ running: item.isRunning }">
+            {{ item.projectName ? `${item.projectName}/` : '' }}{{ item.commandName }}
+          </span>
+          <span :class="streamClass(item.line.stream)">{{ item.ansi.plain }}</span>
+        </div>
+
+        <div v-if="aggregateStats.rows.length === 0" class="empty-state">
+          <Layers />
+          <p>暂无匹配的跨服务日志</p>
+          <p class="hint">可调整关键词或切换到「全部缓存会话」</p>
+        </div>
+      </div>
+
+      <footer class="log-footer">
+        <div class="footer-left">
+          <span class="footer-dot running"></span>
+          <span class="footer-item name-item">跨服务日志聚合视图</span>
+          <span v-if="aggregateStats.totalMatched > aggregateStats.rows.length" class="footer-item">
+            仅展示前 {{ aggregateStats.rows.length }} 条，请缩小关键词范围
+          </span>
+        </div>
+        <div class="footer-right">
+          <span class="footer-item">点击任意日志行即可跳转原服务标签</span>
+        </div>
+      </footer>
+    </div>
+
+    <!-- 单服务日志流主体 -->
+    <div v-else class="log-body" @contextmenu.prevent="onLogContextMenu">
       <!-- 悬浮快速操作区 -->
       <div v-if="sel || activeRun" class="log-floating-controls" @contextmenu.stop>
         <div class="log-search-wrap">
@@ -814,11 +1091,20 @@ function onTabsBarContextMenu(e) {
     </div>
 
     <!-- 底部微型状态栏 (Mini Statusbar) -->
-    <footer v-if="sel || activeRun" class="log-footer">
+    <footer v-if="!aggregateMode && (sel || activeRun)" class="log-footer">
       <div class="footer-left">
         <span class="footer-dot" :class="status.state"></span>
         <span class="footer-item name-item">{{ sel?.command.name ?? activeRun?.commandName }}</span>
-        <span v-if="portOf(sel?.command.cmd)" class="footer-item port-item">{{ portOf(sel?.command.cmd) }}</span>
+        <template v-for="pItem in footerPortItems" :key="pItem.port">
+          <button
+            class="footer-port-btn"
+            :class="{ live: pItem.live }"
+            :title="`${pItem.live ? '实时监听端口' : '命令行端口'}: http://localhost:${pItem.port} — 点击在浏览器打开`"
+            @click="openBrowserUrl(`http://localhost:${pItem.port}`)"
+          >
+            :{{ pItem.port }}
+          </button>
+        </template>
         <span class="footer-sep">·</span>
         <span class="footer-item">PID {{ pid ?? "—" }}</span>
         <span class="footer-sep">·</span>
@@ -832,6 +1118,91 @@ function onTabsBarContextMenu(e) {
         <span class="footer-item" :class="{ 'text-accent': !paused }">{{ paused ? '滚屏暂停' : '实时滚屏' }}</span>
       </div>
     </footer>
+
+    <!-- 端口排查与清理弹窗 -->
+    <div v-if="portModalOpen" class="modal-overlay" @click.self="portModalOpen = false">
+      <div class="modal port-modal" role="dialog" aria-modal="true" aria-label="端口排查与占用清理">
+        <div class="port-modal-header">
+          <h2 class="modal-title">端口探测与占用清理</h2>
+          <button class="btn-ghost icon-btn" title="关闭" @click="portModalOpen = false">
+            <X />
+          </button>
+        </div>
+
+        <div class="port-section">
+          <div class="port-section-title">运行中 XON 服务实时监听端口</div>
+          <div v-if="activePortRuns.length === 0" class="port-empty-tip">
+            当前运行中的服务暂未检测到 TCP 监听端口
+          </div>
+          <div v-else class="active-ports-list">
+            <div v-for="item in activePortRuns" :key="item.runId" class="active-port-row">
+              <span
+                class="active-port-name"
+                title="点击跳转到该服务日志"
+                @click="portModalOpen = false; aggregateMode = false; selectCommand(item.key, item.runId)"
+              >
+                {{ item.projectName ? `${item.projectName} / ` : '' }}{{ item.commandName }}
+              </span>
+              <span class="active-port-pid">PID {{ item.pid }}</span>
+              <div class="active-port-badges">
+                <button
+                  v-for="p in item.ports"
+                  :key="p"
+                  class="port-chip"
+                  title="点击在浏览器打开"
+                  @click="openBrowserUrl(`http://localhost:${p}`)"
+                >
+                  :{{ p }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="port-section">
+          <div class="port-section-title">按端口号排查与清理冲突</div>
+          <form class="port-check-form" @submit.prevent="checkPortInput">
+            <input
+              v-model="portInput"
+              type="text"
+              class="input"
+              placeholder="输入端口号，例如 8080"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn-primary" :disabled="portChecking">
+              {{ portChecking ? "检测中…" : "检测占用" }}
+            </button>
+          </form>
+
+          <div v-if="portError" class="field-error">{{ portError }}</div>
+
+          <div v-if="portCheckedPort != null && !portError" class="port-result-box">
+            <div v-if="portOccupants.length === 0" class="port-free-tip">
+              端口 {{ portCheckedPort }} 当前空闲，无监听进程。
+            </div>
+            <div v-else class="occupant-list">
+              <div v-for="occ in portOccupants" :key="`${occ.port}-${occ.pid}`" class="occupant-row">
+                <div class="occupant-info">
+                  <span class="occupant-proc">{{ occ.processName }}</span>
+                  <span class="occupant-pid">PID {{ occ.pid }}</span>
+                  <span v-if="occ.managedByXon" class="occupant-tag xon">
+                    XON 托管: {{ occ.commandName }}
+                  </span>
+                  <span v-else class="occupant-tag ext">外部进程</span>
+                </div>
+                <button
+                  class="btn-sm"
+                  :class="occ.managedByXon ? 'btn-secondary' : 'btn-danger'"
+                  @click="onKillOccupant(occ)"
+                >
+                  {{ occ.managedByXon ? "停止服务" : "结束进程" }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- 右键上下文菜单 -->
     <ContextMenu
@@ -1123,5 +1494,290 @@ function onTabsBarContextMenu(e) {
 
 .text-accent {
   color: var(--color-accent);
+}
+
+.tabs-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 6px;
+  border-left: 1px solid var(--color-divider);
+  flex: none;
+}
+
+.tabs-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-muted-foreground);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease);
+}
+
+.tabs-tool-btn:hover {
+  background: var(--overlay-hover);
+  color: var(--color-foreground);
+}
+
+.tabs-tool-btn.active {
+  background: var(--color-accent-soft-bg);
+  border-color: var(--color-accent-soft-border);
+  color: var(--color-accent-text);
+}
+
+.tool-btn-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.agg-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.agg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--color-card);
+  border-bottom: 1px solid var(--color-divider);
+  flex: none;
+}
+
+.agg-search-box {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 180px;
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-sm);
+  height: 24px;
+  padding: 0 6px;
+}
+
+.agg-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  outline: none;
+}
+
+.agg-count {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--color-muted-foreground);
+}
+
+.agg-close-btn {
+  font-size: 0.78rem;
+  padding: 2px 8px;
+}
+
+.agg-viewer {
+  flex: 1;
+  min-height: 0;
+}
+
+.agg-line {
+  cursor: pointer;
+}
+
+.agg-line:hover {
+  background: var(--overlay-hover);
+}
+
+.agg-svc-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 0 5px;
+  margin-right: 6px;
+  border-radius: 3px;
+  background: var(--overlay-hover);
+  color: var(--color-muted-foreground);
+  border: 1px solid var(--color-border);
+  white-space: nowrap;
+}
+
+.agg-svc-tag.running {
+  color: var(--color-success);
+  border-color: rgba(163, 190, 140, 0.35);
+}
+
+.footer-port-btn {
+  border: none;
+  background: transparent;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+  color: var(--color-accent);
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.footer-port-btn.live {
+  background: var(--color-accent-soft-bg);
+}
+
+.footer-port-btn:hover {
+  text-decoration: underline;
+}
+
+.port-modal {
+  width: min(520px, 92vw);
+  max-height: 82vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.port-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.port-modal-header .modal-title {
+  margin: 0;
+}
+
+.port-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.port-section-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--color-muted-foreground);
+}
+
+.port-empty-tip,
+.port-free-tip {
+  font-size: 0.82rem;
+  color: var(--color-muted-foreground);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  border: 1px solid var(--color-border);
+}
+
+.active-ports-list,
+.occupant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.active-port-row,
+.occupant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  border: 1px solid var(--color-border);
+  font-size: 0.82rem;
+}
+
+.active-port-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--color-foreground);
+  font-weight: 500;
+}
+
+.active-port-name:hover {
+  color: var(--color-accent);
+}
+
+.active-port-pid,
+.occupant-pid {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--color-muted-foreground);
+}
+
+.active-port-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.port-chip {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-accent-soft-border);
+  background: var(--color-accent-soft-bg);
+  color: var(--color-accent-text);
+  cursor: pointer;
+}
+
+.port-chip:hover {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.port-check-form {
+  display: flex;
+  gap: 8px;
+}
+
+.port-check-form .input {
+  flex: 1;
+}
+
+.occupant-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.occupant-proc {
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.occupant-tag {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.occupant-tag.xon {
+  background: var(--color-accent-soft-bg);
+  color: var(--color-accent-text);
+}
+
+.occupant-tag.ext {
+  background: rgba(235, 203, 139, 0.14);
+  color: var(--color-warning);
 }
 </style>

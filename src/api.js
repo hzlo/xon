@@ -82,6 +82,21 @@ export function listRunning() {
   return impl.listRunning();
 }
 
+/** 查询运行中进程作业树真实监听的 TCP 端口映射 { [runId]: number[] }。 */
+export function getRunningPorts() {
+  return impl.getRunningPorts();
+}
+
+/** 探测指定本机 TCP 端口当前监听进程列表。 */
+export function inspectPort(port) {
+  return impl.inspectPort(port);
+}
+
+/** 结束占用指定端口的外部进程(非 XON 托管)。 */
+export function killPortProcess(port, pid) {
+  return impl.killPortProcess(port, pid);
+}
+
 /**
  * 导出配置到指定 JSON 文件。
  * @param {string} path 系统保存对话框返回的绝对路径
@@ -236,6 +251,9 @@ const tauriImpl = {
   sendInput: (pid, text) => invoke("send_input", { pid, text }),
   stopAllProcesses: () => invoke("stop_all_processes"),
   listRunning: () => invoke("list_running"),
+  getRunningPorts: () => invoke("get_running_ports"),
+  inspectPort: (port) => invoke("inspect_port", { port }),
+  killPortProcess: (port, pid) => invoke("kill_port_process", { port, pid }),
   exportConfig: (path, config) => invoke("export_config", { path, config }),
   importConfig: (path) => invoke("import_config", { path }),
   pickSavePath: () =>
@@ -364,12 +382,12 @@ function createMockImpl() {
         project.remoteSaveDir || "", project.remotePublicUrl || "", command.env ?? {}, pipeline ?? null]);
     }
     if (!["", "service", "task"].includes(kind) || !cmd?.trim()) return null;
-    const env = { ...(command.env ?? {}) };
+    const env = { ...(project.env ?? {}), ...(command.env ?? {}) };
     if (project.saveDir && !("XON_SAVE_DIR" in env)) env.XON_SAVE_DIR = project.saveDir;
     const entries = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     if (new Set(entries.map(([key]) => key.toUpperCase())).size !== entries.length) return null;
     return JSON.stringify([cmd, stopCmd, shell?.toLowerCase() === "powershell" ? "powershell" : "cmd",
-      cwd || project.dir || "", entries]);
+      cwd || project.dir || "", entries, !!project.loadDotEnv]);
   }
 
   function mcpStatus() {
@@ -466,6 +484,35 @@ function createMockImpl() {
     async listRunning() {
       return [...running.values()].map(({ info }) => info);
     },
+    async getRunningPorts() {
+      const out = {};
+      for (const [runId, { info }] of running.entries()) {
+        const found = findCommand(info.projectId, info.commandId);
+        const m = found?.command?.cmd?.match(/(?:--port[=\s]|:|-p\s+|PORT=|port=)(\d{2,5})/i);
+        if (m) out[runId] = [Number(m[1])];
+      }
+      return out;
+    },
+    async inspectPort(port) {
+      const target = Number(port);
+      if (!target || target < 1 || target > 65535) throw new Error("端口号必须为 1~65535");
+      for (const [runId, { info }] of running.entries()) {
+        const found = findCommand(info.projectId, info.commandId);
+        const m = found?.command?.cmd?.match(/(?:--port[=\s]|:|-p\s+|PORT=|port=)(\d{2,5})/i);
+        if (m && Number(m[1]) === target) {
+          return [{
+            pid: info.pid,
+            processName: "node.exe",
+            port: target,
+            managedByXon: true,
+            runId,
+            commandName: info.commandName,
+          }];
+        }
+      }
+      return [];
+    },
+    async killPortProcess() {},
     async mcpStatus() {
       return mcpStatus();
     },

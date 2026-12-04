@@ -18,10 +18,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{
-    data_dir, list_running_core, prepare_stop, read_config_raw, send_input_to_holder,
-    start_process_core, stop_process_core, sync_command_alerts, with_config_lock, write_config,
-    AppConfig, CommandSpec, Group, PipelineSpec, ProcessRegistry, Project, RunIdentity, Scenario,
-    ScenarioItem, StartRequest, EXIT_CLEANUP_DONE,
+    collect_running_ports_core, data_dir, inspect_port_core, kill_port_process_core,
+    list_running_core, prepare_stop, read_config_raw, send_input_to_holder, start_process_core,
+    stop_process_core, sync_command_alerts, with_config_lock, write_config, AppConfig, CommandSpec,
+    Group, PipelineSpec, ProcessRegistry, Project, RunIdentity, Scenario, ScenarioItem,
+    StartRequest, EXIT_CLEANUP_DONE,
     mcp_logs::LogHistory,
     mcp_pipe,
     mcp_wire::{Reply, Request, WirePipelineInput, WireScenarioItem},
@@ -353,7 +354,7 @@ pub(super) fn fingerprint(req: &StartRequest) -> [u8; 32] {
         "cmd"
     };
     let env = req.env.iter().collect::<BTreeMap<_, _>>();
-    let bytes = serde_json::to_vec(&(&req.cmd, &req.stop_cmd, shell, &req.cwd, env))
+    let bytes = serde_json::to_vec(&(&req.cmd, &req.stop_cmd, shell, &req.cwd, env, req.load_dot_env))
         .expect("只序列化命令字符串和环境变量");
     Sha256::digest(bytes).into()
 }
@@ -616,6 +617,7 @@ fn build_pipeline_start_request(
         shell: "powershell".into(),
         cwd: String::new(),
         env,
+        load_dot_env: false,
         notify_on_error: command.notify_on_error,
     })
 }
@@ -653,7 +655,10 @@ fn saved_request(
     if command.cmd.trim().is_empty() {
         return Err("命令内容为空".into());
     }
-    let mut env = command.env.clone();
+    let mut env = project.env.clone();
+    for (k, v) in &command.env {
+        env.insert(k.clone(), v.clone());
+    }
     if !project.save_dir.is_empty() {
         env.entry("XON_SAVE_DIR".into())
             .or_insert_with(|| project.save_dir.clone());
@@ -672,6 +677,7 @@ fn saved_request(
             command.cwd.clone()
         },
         env,
+        load_dot_env: project.load_dot_env,
         notify_on_error: command.notify_on_error,
     })
 }
@@ -935,6 +941,8 @@ fn project_to_json(
         "gitTunnel": project.git_tunnel,
         "remoteSaveDir": project.remote_save_dir,
         "remotePublicUrl": project.remote_public_url,
+        "env": project.env,
+        "loadDotEnv": project.load_dot_env,
         "commands": commands,
     })
 }
@@ -1184,6 +1192,38 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
             app.state::<LogHistory>()
                 .page(&run_id, cursor, limit, allowed)?,
         ),
+        Request::GetErrors { run_id, limit } => value(
+            app.state::<LogHistory>()
+                .errors(run_id.as_deref(), limit, allowed)?,
+        ),
+        Request::ListPorts { port } => match port {
+            Some(p) => {
+                let mut occupants = inspect_port_core(&registry, p)?;
+                if !allow_all {
+                    let authorized_runs: HashSet<String> = list_running_core(&registry, allowed)
+                        .into_iter()
+                        .map(|r| r.run_id)
+                        .collect();
+                    for occ in &mut occupants {
+                        if occ.managed_by_xon
+                            && !occ
+                                .run_id
+                                .as_ref()
+                                .is_some_and(|rid| authorized_runs.contains(rid))
+                        {
+                            occ.run_id = None;
+                            occ.command_name = Some("<未授权的 XON 服务>".into());
+                        }
+                    }
+                }
+                Ok(json!({ "port": p, "occupants": occupants }))
+            }
+            None => value(collect_running_ports_core(&registry, allowed)),
+        },
+        Request::KillPortProcess { port, pid } => {
+            kill_port_process_core(&registry, port, pid)?;
+            Ok(json!({ "killed": true, "port": port, "pid": pid }))
+        }
         Request::CreateProject {
             name,
             dir,
@@ -1192,11 +1232,14 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
             git_tunnel,
             remote_save_dir,
             remote_public_url,
+            env,
+            load_dot_env,
         } => {
             let name = name.trim();
             if name.is_empty() {
                 return Err("项目名称不能为空".into());
             }
+            validate_env_keys(&env)?;
             let id = gen_id("p");
             let project = Project {
                 id: id.clone(),
@@ -1207,6 +1250,8 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
                 git_tunnel: git_tunnel.trim().to_owned(),
                 remote_save_dir: remote_save_dir.trim().to_owned(),
                 remote_public_url: remote_public_url.trim().to_owned(),
+                env,
+                load_dot_env,
                 collapsed: false,
                 commands: Vec::new(),
             };
@@ -1225,6 +1270,8 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
             git_tunnel,
             remote_save_dir,
             remote_public_url,
+            env,
+            load_dot_env,
         } => {
             let (config, updated) = mutate_mcp_config(app, &control, &registry, |config| {
                 let project = find_project_mut(config, project_id.trim())
@@ -1242,6 +1289,13 @@ async fn dispatch(app: &AppHandle, generation: u64, request: Request) -> Reply {
                 if let Some(v) = git_tunnel { project.git_tunnel = v.trim().to_owned(); }
                 if let Some(v) = remote_save_dir { project.remote_save_dir = v.trim().to_owned(); }
                 if let Some(v) = remote_public_url { project.remote_public_url = v.trim().to_owned(); }
+                if let Some(v) = env {
+                    validate_env_keys(&v)?;
+                    project.env = v;
+                }
+                if let Some(v) = load_dot_env {
+                    project.load_dot_env = v;
+                }
                 Ok(project.clone())
             })?;
             Ok(project_to_json(&config, &updated, allow_all, &grants))
@@ -1704,6 +1758,28 @@ mod tests {
         config.projects[0].dir = "not-used".into();
         assert!(grant.matches_config(&config));
         config.projects[0].save_dir = "new-output".into();
+        assert!(!grant.matches_config(&config));
+    }
+
+    #[test]
+    fn project_env_merges_with_command_override_and_invalidates_grant() {
+        let mut config: AppConfig = serde_json::from_value(json!({"projects":[{
+            "id":"p", "name":"project", "env": {"SHARED":"from-proj", "PORT":"8080"},
+            "loadDotEnv": false,
+            "commands":[{"id":"c", "name":"command", "cmd":"run", "env":{"PORT":"9090"}}]
+        }]}))
+        .unwrap();
+        let req = saved_request(&config, "p", "c").unwrap();
+        assert_eq!(req.env.get("SHARED").map(String::as_str), Some("from-proj"));
+        assert_eq!(req.env.get("PORT").map(String::as_str), Some("9090"));
+
+        let grant = Grant {
+            project_id: "p".into(),
+            command_id: "c".into(),
+            fingerprint: fingerprint(&req),
+        };
+        assert!(grant.matches_config(&config));
+        config.projects[0].load_dot_env = true;
         assert!(!grant.matches_config(&config));
     }
 

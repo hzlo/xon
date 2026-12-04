@@ -48,6 +48,10 @@ pub enum Request {
         remote_save_dir: String,
         #[serde(default)]
         remote_public_url: String,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        #[serde(default)]
+        load_dot_env: bool,
     },
     UpdateProject {
         project_id: String,
@@ -58,6 +62,8 @@ pub enum Request {
         git_tunnel: Option<String>,
         remote_save_dir: Option<String>,
         remote_public_url: Option<String>,
+        env: Option<HashMap<String, String>>,
+        load_dot_env: Option<bool>,
     },
     DeleteProject {
         project_id: String,
@@ -123,6 +129,17 @@ pub enum Request {
         cursor: Option<u64>,
         limit: Option<usize>,
     },
+    GetErrors {
+        run_id: Option<String>,
+        limit: Option<usize>,
+    },
+    ListPorts {
+        port: Option<u16>,
+    },
+    KillPortProcess {
+        port: u16,
+        pid: u32,
+    },
     ListScenarios,
     CreateScenario {
         name: String,
@@ -161,6 +178,8 @@ impl Request {
             Self::ListProjects
                 | Self::ListRunning
                 | Self::GetLogs { .. }
+                | Self::GetErrors { .. }
+                | Self::ListPorts { .. }
                 | Self::ListScenarios
                 | Self::GetSettings
         )

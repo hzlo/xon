@@ -99,6 +99,18 @@ impl ErrorAlerts {
     }
 }
 
+/// 单行错误提取（供 MCP 聚合查询复用）：命中返回 `(清洗后的完整行, 摘要)`。
+pub(crate) fn extract_error(raw: &str) -> Option<(String, String)> {
+    let (line, truncated) = clean_line(raw);
+    let trimmed = line.trim_start_matches('\u{feff}').trim();
+    let signal = log_signal(trimmed);
+    if !is_error(signal) {
+        return None;
+    }
+    let summary = summarize(signal, truncated);
+    Some((line.into_owned(), summary))
+}
+
 fn clean_line(raw: &str) -> (Cow<'_, str>, bool) {
     let mut end = raw.len().min(MAX_LINE_BYTES);
     while !raw.is_char_boundary(end) {

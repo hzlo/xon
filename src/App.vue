@@ -1,16 +1,14 @@
 <script setup>
-// 应用外壳:自定义标题栏(Run Configuration 方案胶囊/窗口控制)+ 工具条
-// + 左侧无限嵌套分组树 / 右侧实时终端,双面板可拖拽调整宽度。
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+// 应用外壳:自定义标题栏 + 工具条
+// + 左侧项目树 / 中间实时终端 / 右侧可折叠运行方案抽屉,支持拖拽调整宽度。
+import { computed, defineAsyncComponent, onMounted, ref, shallowRef, watch } from "vue";
 import {
   ChevronDown,
   Download,
-  Play,
-  Plus,
+  PanelRight,
   Settings as SettingsIcon,
   Square,
   Upload,
-  Zap,
 } from "lucide-vue-next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -23,16 +21,13 @@ import {
   formatDuration,
   importConfigFromFile,
   initStore,
-  isScenarioRunning,
   locateCommand,
   notify,
   removeScenario,
-  runScenario,
   selectCommand,
   selectRun,
   stopAll,
   stopRun,
-  stopScenario,
   updateCommand,
   updateProject,
   updateScenario,
@@ -43,6 +38,7 @@ import { isTauri } from "./api.js";
 import logoColor from "./assets/logo-color.svg";
 import SidebarPane from "./components/SidebarPane.vue";
 import LogPane from "./components/LogPane.vue";
+import ScenarioDrawer from "./components/ScenarioDrawer.vue";
 
 import { checkUpdate } from "./updater.js";
 
@@ -98,48 +94,103 @@ onMounted(() => {
       // 静默检查，忽略错误
     }
   }, 4000);
-
-  window.addEventListener("click", closeScenarioMenu);
-});
-
-onBeforeUnmount(() => {
-  window.removeEventListener("click", closeScenarioMenu);
 });
 
 const logoSrc = computed(() => logoColor);
+
+function readStoredBool(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // 忽略存储异常
+  }
+  return fallback;
+}
+
+function readStoredWidth(key, fallback, min, max) {
+  try {
+    const n = Number(localStorage.getItem(key));
+    if (Number.isFinite(n) && n >= min && n <= max) return n;
+  } catch {
+    // 忽略存储异常
+  }
+  return fallback;
+}
+
+function writeStorage(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // 忽略存储异常
+  }
+}
 
 // ---- 面板分隔条 ----
 const SIDEBAR_MIN = 240;
 const SIDEBAR_MAX = 640;
 const sidebarWidth = ref(360);
 
-function onSplitterPointerdown(e) {
+const DRAWER_MIN = 210;
+const DRAWER_MAX = 420;
+const scenarioDrawerOpen = ref(readStoredBool("xon.scenarioDrawerOpen", true));
+const scenarioDrawerWidth = ref(readStoredWidth("xon.scenarioDrawerWidth", 256, DRAWER_MIN, DRAWER_MAX));
+
+function setScenarioDrawerOpen(open) {
+  scenarioDrawerOpen.value = open;
+  writeStorage("xon.scenarioDrawerOpen", open);
+}
+
+function toggleScenarioDrawer() {
+  setScenarioDrawerOpen(!scenarioDrawerOpen.value);
+}
+
+function startColumnResize(e, widthRef, min, max, sign, persistKey = "") {
   e.preventDefault();
   const startX = e.clientX;
-  const startWidth = sidebarWidth.value;
+  const startWidth = widthRef.value;
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
 
   const onMove = (ev) => {
-    sidebarWidth.value = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, startWidth + ev.clientX - startX));
+    widthRef.value = Math.min(max, Math.max(min, startWidth + (ev.clientX - startX) * sign));
   };
   const onUp = () => {
     target.removeEventListener("pointermove", onMove);
     target.removeEventListener("pointerup", onUp);
+    if (persistKey) writeStorage(persistKey, widthRef.value);
   };
   target.addEventListener("pointermove", onMove);
   target.addEventListener("pointerup", onUp);
 }
 
-function onSplitterKeydown(e) {
+function handleSplitterKey(e, widthRef, min, max, sign, persistKey = "") {
   if (e.key === "ArrowLeft") {
-    sidebarWidth.value = Math.max(SIDEBAR_MIN, sidebarWidth.value - 16);
+    widthRef.value = Math.min(max, Math.max(min, widthRef.value - 16 * sign));
   } else if (e.key === "ArrowRight") {
-    sidebarWidth.value = Math.min(SIDEBAR_MAX, sidebarWidth.value + 16);
+    widthRef.value = Math.min(max, Math.max(min, widthRef.value + 16 * sign));
   } else {
     return;
   }
+  if (persistKey) writeStorage(persistKey, widthRef.value);
   e.preventDefault();
+}
+
+function onSplitterPointerdown(e) {
+  startColumnResize(e, sidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX, 1);
+}
+
+function onSplitterKeydown(e) {
+  handleSplitterKey(e, sidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX, 1);
+}
+
+function onDrawerSplitterPointerdown(e) {
+  startColumnResize(e, scenarioDrawerWidth, DRAWER_MIN, DRAWER_MAX, -1, "xon.scenarioDrawerWidth");
+}
+
+function onDrawerSplitterKeydown(e) {
+  handleSplitterKey(e, scenarioDrawerWidth, DRAWER_MIN, DRAWER_MAX, -1, "xon.scenarioDrawerWidth");
 }
 
 // ---- 新建 / 编辑对话框(项目、命令;mode 区分新建/编辑) ----
@@ -200,61 +251,15 @@ function submitSettings(form) {
   settingsOpen.value = false;
 }
 
-// ---- 运行方案 (Run Configuration) ----
+// ---- 运行方案弹窗 ----
 const scenarioOpen = ref(null); // null = 关闭; {} = 新建; {scenario} = 编辑
-const activeScenarioId = ref("");
-const scenarioMenuOpen = ref(false);
-
-function closeScenarioMenu(e) {
-  if (!e.target.closest(".run-config-pill")) {
-    scenarioMenuOpen.value = false;
-  }
-}
-
-const activeScenario = computed(() =>
-  store.scenarios.value.find((s) => s.id === activeScenarioId.value) ?? null,
-);
-
-watch(
-  () => store.scenarios.value,
-  (list) => {
-    if (!activeScenarioId.value && list && list.length > 0) {
-      activeScenarioId.value = list[0].id;
-    }
-  },
-  { immediate: true },
-);
-
-function selectScenario(id) {
-  activeScenarioId.value = id;
-  scenarioMenuOpen.value = false;
-}
 
 function openNewScenario() {
-  scenarioMenuOpen.value = false;
   scenarioOpen.value = {};
 }
 
-function openManageScenario() {
-  scenarioMenuOpen.value = false;
-  if (activeScenario.value) {
-    scenarioOpen.value = { scenario: activeScenario.value };
-  } else {
-    scenarioOpen.value = {};
-  }
-}
-
-async function runActiveScenario() {
-  if (!activeScenario.value) return;
-  const n = await runScenario(activeScenario.value);
-  if (n === 0) notify("方案没有启动新命令");
-}
-
-const isCurrentScenarioRunning = computed(() => isScenarioRunning(activeScenario.value));
-
-async function stopActiveScenario() {
-  if (!activeScenario.value) return;
-  await stopScenario(activeScenario.value);
+function openEditScenario(scenario) {
+  scenarioOpen.value = scenario ? { scenario } : {};
 }
 
 // ---- 运行中命令监控 & 悬停菜单 ----
@@ -300,10 +305,7 @@ const runningList = computed(() => {
 function submitScenario(form) {
   const editing = scenarioOpen.value?.scenario;
   if (editing) updateScenario(editing, form.name, form.items);
-  else {
-    const s = addScenario(form.name, form.items);
-    activeScenarioId.value = s.id;
-  }
+  else addScenario(form.name, form.items);
   scenarioOpen.value = null;
 }
 
@@ -312,7 +314,6 @@ async function onDeleteScenario() {
   if (!s) return;
   if (await confirmAction(`删除方案「${s.name}」?`, { title: "删除方案", danger: true })) {
     removeScenario(s);
-    if (activeScenarioId.value === s.id) activeScenarioId.value = "";
     scenarioOpen.value = null;
   }
 }
@@ -346,75 +347,17 @@ async function onImport() {
 
       <span class="spacer drag-fill" data-tauri-drag-region></span>
 
-      <!-- 中间：Run Configuration 运行方案胶囊 -->
-      <div class="run-config-pill">
-        <div
-          class="scenario-picker-trigger"
-          title="切换运行方案"
-          @click.stop="scenarioMenuOpen = !scenarioMenuOpen"
-        >
-          <Zap class="pill-icon" />
-          <span class="scenario-name">{{ activeScenario?.name || '选择运行方案…' }}</span>
-          <span v-if="activeScenario" class="scenario-count">({{ activeScenario.items.length }})</span>
-          <ChevronDown class="pill-chevron" />
-        </div>
-
-        <!-- 方案下拉菜单浮层 -->
-        <div v-if="scenarioMenuOpen" class="scenario-dropdown-menu">
-          <div v-if="store.scenarios.value.length === 0" class="menu-empty">
-            暂无运行方案
-          </div>
-          <button
-            v-for="s in store.scenarios.value"
-            :key="s.id"
-            class="menu-item"
-            :class="{ active: s.id === activeScenarioId }"
-            @click="selectScenario(s.id)"
-          >
-            <span class="menu-item-name">{{ s.name }}</span>
-            <span class="menu-item-count">{{ s.items.length }} 个命令</span>
-          </button>
-
-          <div class="menu-sep"></div>
-
-          <button class="menu-item action-item" @click="openNewScenario">
-            <Plus class="item-icon" />
-            <span>新建运行方案…</span>
-          </button>
-          <button v-if="activeScenario" class="menu-item action-item" @click="openManageScenario">
-            <SettingsIcon class="item-icon" />
-            <span>编辑当前方案…</span>
-          </button>
-        </div>
-
-        <span class="pill-sep" aria-hidden="true"></span>
-
-        <!-- 启动方案按钮 -->
-        <button
-          class="pill-action-btn run-btn"
-          :disabled="!activeScenario"
-          :title="activeScenario ? `批量启动方案: ${activeScenario.name}` : '请先选择方案'"
-          @click="runActiveScenario"
-        >
-          <Play class="pill-action-icon" />
-          <span>启动方案</span>
-        </button>
-
-        <!-- 停止方案按钮 (仅在通过该方案启动且仍有运行中命令时出现) -->
-        <button
-          v-if="isCurrentScenarioRunning"
-          class="pill-action-btn stop-btn"
-          :title="`停止当前方案: ${activeScenario?.name || ''}`"
-          @click="stopActiveScenario"
-        >
-          <Square class="pill-action-icon" />
-        </button>
-      </div>
-
-      <span class="spacer drag-fill" data-tauri-drag-region></span>
-
-      <!-- 右侧：全局监控与设置 -->
+      <!-- 右侧：方案抽屉开关、全局监控与设置 -->
       <div class="titlebar-right" data-tauri-drag-region>
+        <button
+          class="drawer-toggle-btn"
+          :class="{ active: scenarioDrawerOpen }"
+          :title="scenarioDrawerOpen ? '收起运行方案栏' : '展开运行方案栏'"
+          @click="toggleScenarioDrawer"
+        >
+          <PanelRight class="drawer-toggle-icon" />
+          <span>方案栏</span>
+        </button>
         <!-- 运行中指示器与悬停浮层 -->
         <div
           class="running-wrapper"
@@ -553,6 +496,33 @@ async function onImport() {
       ></div>
 
       <LogPane />
+
+      <template v-if="scenarioDrawerOpen">
+        <div
+          class="splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽或用左右方向键调整方案栏宽度"
+          :aria-valuenow="scenarioDrawerWidth"
+          :aria-valuemin="DRAWER_MIN"
+          :aria-valuemax="DRAWER_MAX"
+          tabindex="0"
+          @pointerdown="onDrawerSplitterPointerdown"
+          @keydown="onDrawerSplitterKeydown"
+        ></div>
+
+        <aside
+          class="right-drawer"
+          :style="{ width: `${scenarioDrawerWidth}px` }"
+          aria-label="运行方案"
+        >
+          <ScenarioDrawer
+            @create="openNewScenario"
+            @edit="openEditScenario"
+            @close="setScenarioDrawerOpen(false)"
+          />
+        </aside>
+      </template>
     </main>
 
     <EditDialog
@@ -662,179 +632,32 @@ async function onImport() {
   align-self: stretch;
 }
 
-/* 居中 Run Configuration 运行方案胶囊 */
-.run-config-pill {
-  position: relative;
+.drawer-toggle-btn {
   display: inline-flex;
   align-items: center;
-  background: var(--input-bg);
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  padding: 2px 4px;
-  height: 28px;
-  box-shadow: var(--shadow-sm);
-  user-select: none;
-}
-
-.scenario-picker-trigger {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  font-size: 0.85rem;
-  color: var(--color-foreground);
-  transition: background var(--dur-fast) var(--ease);
-}
-.scenario-picker-trigger:hover {
   background: var(--overlay-hover);
-}
-
-.pill-icon {
-  width: 13px;
-  height: 13px;
-  color: var(--color-accent);
-}
-
-.scenario-name {
-  font-weight: 500;
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.scenario-count {
-  font-family: var(--font-mono);
-  font-size: 0.8rem;
   color: var(--color-muted-foreground);
-}
-
-.pill-chevron {
-  width: 11px;
-  height: 11px;
-  color: var(--color-muted-foreground);
-  opacity: 0.7;
-}
-
-.pill-sep {
-  width: 1px;
-  height: 14px;
-  background: var(--color-border);
-  margin: 0 4px;
-}
-
-.pill-action-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  height: 22px;
-  border: none;
-  border-radius: var(--radius-sm);
-  font-size: 0.82rem;
-  font-weight: 500;
+  font: 500 0.82rem var(--font-ui);
   cursor: pointer;
   transition: all var(--dur-fast) var(--ease);
 }
-
-.run-btn {
-  background: var(--color-accent);
-  color: var(--color-on-accent);
-}
-.run-btn:hover:not(:disabled) {
-  background: var(--color-accent-hover);
-}
-.run-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.stop-btn {
-  background: var(--color-destructive-soft-bg);
-  color: var(--color-destructive);
-  padding: 2px 6px;
-  margin-left: 3px;
-}
-.stop-btn:hover {
-  background: var(--color-destructive-soft-border);
-}
-
-.pill-action-icon {
-  width: 11px;
-  height: 11px;
-}
-
-/* 方案下拉菜单浮层 */
-.scenario-dropdown-menu {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  margin-top: 6px;
-  background: var(--color-card);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3);
-  min-width: 220px;
-  padding: 4px;
-  z-index: 1000;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.menu-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  border: none;
+.drawer-toggle-btn:hover {
   color: var(--color-foreground);
-  font-size: 0.85rem;
-  cursor: pointer;
-  text-align: left;
-  transition: background var(--dur-fast) var(--ease);
+  border-color: var(--color-elevated);
 }
-.menu-item:hover {
-  background: var(--overlay-hover);
+.drawer-toggle-btn.active {
+  color: var(--color-accent-text);
+  border-color: var(--color-accent-soft-border);
+  background: var(--color-accent-soft-bg);
 }
-.menu-item.active {
-  background: var(--overlay-selected);
-  color: var(--color-accent);
-}
-.menu-item-name {
-  font-weight: 500;
-}
-.menu-item-count {
-  font-size: 0.8rem;
-  color: var(--color-muted-foreground);
-  font-family: var(--font-mono);
-}
-.menu-sep {
-  height: 1px;
-  background: var(--color-divider);
-  margin: 3px 0;
-}
-.action-item {
-  justify-content: flex-start;
-  gap: 6px;
-  color: var(--color-muted-foreground);
-}
-.action-item:hover {
-  color: var(--color-foreground);
-}
-.item-icon {
+.drawer-toggle-icon {
   width: 13px;
   height: 13px;
-}
-.menu-empty {
-  padding: 8px;
-  font-size: 0.82rem;
-  color: var(--color-muted-foreground);
-  text-align: center;
 }
 
 .titlebar-right {
@@ -1123,7 +946,8 @@ async function onImport() {
   min-height: 0;
 }
 
-.sidebar {
+.sidebar,
+.right-drawer {
   flex: none;
   background: var(--color-card);
   min-width: 0;

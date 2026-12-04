@@ -32,6 +32,7 @@ const form = reactive({
   cwd: props.initial.cwd ?? "",
   kindType: props.initial.kind ?? (props.initial.cmd ? (isTaskCommand(props.initial) ? "task" : "service") : "service"),
   notifyOnError: props.initial.notifyOnError === true,
+  loadDotEnv: props.initial.loadDotEnv === true,
   envText: Object.entries(props.initial.env ?? {})
     .map(([k, v]) => `${k}=${v}`)
     .join("\n"),
@@ -185,6 +186,7 @@ function submit() {
     shell: form.shell || "cmd",
     cwd: form.cwd.trim(),
     kind: form.kindType,
+    ...(props.kind === "project" ? { loadDotEnv: form.loadDotEnv === true } : {}),
     ...(props.kind === "command" ? { notifyOnError: form.notifyOnError } : {}),
     env,
   });
@@ -277,6 +279,16 @@ function submit() {
                 <FolderOpen />浏览…
               </button>
             </div>
+          </div>
+          <div class="field">
+            <label for="project-env">项目共享环境变量(每行 KEY=VALUE，可被单条命令覆盖)</label>
+            <textarea id="project-env" autocomplete="off" spellcheck="false" v-model="form.envText" class="textarea" rows="3" placeholder="例如 SPRING_PROFILES_ACTIVE=dev"></textarea>
+          </div>
+          <div class="field">
+            <label class="checkbox-label">
+              <input type="checkbox" v-model="form.loadDotEnv" />
+              <span>启动命令时自动读取工作目录中的 .env 文件</span>
+            </label>
           </div>
         </template>
 

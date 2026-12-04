@@ -118,8 +118,8 @@ npm run tauri build
 | 工具 | 用途 |
 | :--- | :--- |
 | `list_projects` | 列出所有项目、命令完整配置（含本地命令与容器流水线）及当前授权状态。 |
-| `create_project` | 创建项目（支持 `name`、`dir`、`saveDir`、默认 `sshHost`/`gitTunnel`/`remoteSaveDir`/`remotePublicUrl`）。 |
-| `update_project` | 修改已有项目的任意配置字段，XON 界面即时同步。 |
+| `create_project` | 创建项目（支持 `name`、`dir`、`saveDir`、项目共享环境变量 `env` / `.env` 加载、默认远程 SSH/Docker 参数）。 |
+| `update_project` | 修改已有项目的任意配置字段（含 `env`、`loadDotEnv`），XON 界面即时同步。 |
 | `delete_project` | 删除项目，自动停止其下运行中进程并清理方案引用。 |
 | `create_command` | 创建命令（支持 `service`、`task` 及远程 Docker 构建 `pipeline`、环境变量与错误提醒）。 |
 | `update_command` | 修改已有命令的配置或类型（含环境变量与 `pipeline` 参数）。 |
@@ -131,16 +131,19 @@ npm run tauri build
 | `stop_all` | 停止全部运行中的命令并取消待执行的方案延时启动。 |
 | `send_input` | 传入 `runId` 和 `text`，向运行中的进程标准输入（stdin）写入一行指令。 |
 | `get_logs` | 传入 `runId` 读取最近日志；下次把返回的 `nextCursor` 作为 `cursor` 继续读取。日志只在 XON 内存中短期保留。 |
+| `get_errors` | 获取已授权运行会话（或指定 `runId`）聚合提取的错误摘要与紧邻前置上下文日志。 |
+| `list_ports` | 列出运行中服务作业树真实监听的 TCP 端口，或传入 `port` 查询当前占用该端口的进程信息。 |
+| `kill_port_process` | 传入 `port` 与 `pid`，终止占用指定端口的非 XON 外部游离进程。 |
 | `list_scenarios` | 列出所有运行方案及其命令项与延时配置。 |
 | `create_scenario` | 创建运行方案（批量启动命令组合与单项延时）。 |
 | `update_scenario` | 修改运行方案名称或命令列表。 |
 | `delete_scenario` | 删除运行方案。 |
-| `start_scenario` | 按方案顺序与配置的延时启动批量命令，XON 界面状态胶囊同步。 |
+| `start_scenario` | 按方案顺序与配置的延时启动批量命令，XON 界面同步更新。 |
 | `stop_scenario` | 取消方案未执行的延时启动并停止方案内所有运行中命令。 |
 | `get_settings` | 读取当前 XON 界面设置（强调色、字体、字号、关闭行为）。 |
 | `update_settings` | 修改 XON 界面设置并即时应用同步。 |
 
-共提供以上 22 项工具，完整覆盖 XON 手动配置与运行控制的全部能力。
+共提供以上 25 项工具，完整覆盖 XON 手动配置与运行控制的全部能力。
 
 ---
 

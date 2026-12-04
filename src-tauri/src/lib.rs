@@ -11,7 +11,7 @@
 //   避免 `ping` 等系统工具输出乱码;判定缓冲有 4KB 上限,内存有界。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command as StdCommand,
@@ -24,6 +24,7 @@ mod mcp_control;
 mod mcp_logs;
 mod mcp_pipe;
 mod mcp_wire;
+mod net_ports;
 
 use encoding_rs::{CoderResult, Decoder, GBK, UTF_8};
 use error_alert::{ErrorAlert, ErrorAlerts};
@@ -207,6 +208,12 @@ pub struct Project {
     /// 项目级默认远端产物下载地址前缀
     #[serde(default)]
     pub remote_public_url: String,
+    /// 项目级共享环境变量
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// 启动命令时自动读取工作目录中的 .env 文件
+    #[serde(default)]
+    pub load_dot_env: bool,
     /// 折叠命令列表(纯 UI 状态)
     #[serde(default)]
     pub collapsed: bool,
@@ -305,6 +312,8 @@ pub struct StartRequest {
     #[serde(default)]
     pub env: HashMap<String, String>,
     #[serde(default)]
+    pub load_dot_env: bool,
+    #[serde(default)]
     pub notify_on_error: bool,
 }
 
@@ -336,6 +345,8 @@ struct LogChunk {
     stream: &'static str,
     ts: u64,
     lines: Vec<String>,
+    #[serde(default)]
+    replace_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -449,6 +460,50 @@ impl JobObject {
             }
         }
     }
+
+    /// 枚举当前 Job 内所有活跃进程的 PID
+    pub fn process_ids(&self) -> Vec<u32> {
+        use windows::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+
+        unsafe {
+            let mut cap: usize = 64;
+            for _ in 0..4 {
+                let mut words = vec![0usize; 1 + cap];
+                let byte_len = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                    + (cap.saturating_sub(1)) * std::mem::size_of::<usize>();
+                let res = QueryInformationJobObject(
+                    Some(self.handle),
+                    JobObjectBasicProcessIdList,
+                    words.as_mut_ptr().cast(),
+                    byte_len as u32,
+                    None,
+                );
+                let header = &*(words.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST);
+                let assigned = header.NumberOfAssignedProcesses as usize;
+                let listed = header.NumberOfProcessIdsInList as usize;
+                if res.is_ok() {
+                    if assigned > cap && listed < assigned {
+                        cap = assigned.max(cap * 2);
+                        continue;
+                    }
+                    let slice = std::slice::from_raw_parts(
+                        header.ProcessIdList.as_ptr(),
+                        listed.min(cap),
+                    );
+                    return slice.iter().filter_map(|&id| u32::try_from(id).ok()).collect();
+                }
+                if assigned > cap {
+                    cap = assigned.max(cap * 2);
+                    continue;
+                }
+                break;
+            }
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -514,14 +569,17 @@ impl CommandAlerts {
 
     fn collect(
         &mut self,
-        lines: &[(Stream, String)],
+        lines: &[(Stream, String, bool)],
         now: Instant,
     ) -> Option<(u64, ErrorAlert)> {
         if !self.enabled {
             return None;
         }
         let mut alert = self.errors.take_due(now);
-        for (_, line) in lines {
+        for (_, line, replace) in lines {
+            if *replace {
+                continue;
+            }
             if let Some(next) = self.errors.observe(line, now) {
                 alert = Some(next);
             }
@@ -678,7 +736,7 @@ enum DecodeMode {
 }
 
 /// 行式解码器:字节块 → 完整行。探测期 ASCII 前缀即时放行,自首个非 ASCII 字节起
-/// 持有原始字节(上限 4KB),判定后全程单编码。
+/// 持有原始字节(上限 4KB),判定后全程单编码。支持独立 `\r` 进度行原地刷新。
 struct LineDecoder {
     mode: DecodeMode,
     carry: String,
@@ -686,6 +744,8 @@ struct LineDecoder {
     search_from: usize,
     /// 复用的解码输出缓冲,避免每块重新分配
     scratch: String,
+    /// 当前是否处于未换行 `\r` 原地刷新态
+    cr_open: bool,
 }
 
 impl LineDecoder {
@@ -695,10 +755,18 @@ impl LineDecoder {
             carry: String::new(),
             search_from: 0,
             scratch: String::new(),
+            cr_open: false,
         }
     }
 
+    #[cfg(test)]
     fn feed(&mut self, chunk: &[u8], eof: bool, out: &mut Vec<String>) {
+        let mut events = Vec::new();
+        self.feed_events(chunk, eof, &mut events);
+        out.extend(events.into_iter().map(|(text, _)| text));
+    }
+
+    fn feed_events(&mut self, chunk: &[u8], eof: bool, out: &mut Vec<(String, bool)>) {
         if !matches!(self.mode, DecodeMode::Probe(_)) {
             self.decode_chunk(chunk, eof, out);
             return;
@@ -738,7 +806,7 @@ impl LineDecoder {
         self.decode_chunk(&bytes, eof, out);
     }
 
-    fn decode_chunk(&mut self, chunk: &[u8], last: bool, out: &mut Vec<String>) {
+    fn decode_chunk(&mut self, chunk: &[u8], last: bool, out: &mut Vec<(String, bool)>) {
         let dec = match &mut self.mode {
             DecodeMode::Probe(_) => return,
             DecodeMode::Utf8(d) => d,
@@ -760,6 +828,9 @@ impl LineDecoder {
         }
         self.carry.push_str(&self.scratch);
         self.split_lines(out);
+        if !last {
+            self.flush_cr_updates(out);
+        }
         // 长时间不换行的输出(如进度条)不能无限占用内存:超过上限就切一段发出去,
         // 剩余部分继续拼接,前端仍能看到持续输出
         if self.carry.len() > MAX_LOG_LINE_BYTES {
@@ -770,13 +841,13 @@ impl LineDecoder {
             if cut > 0 {
                 let tail = self.carry.split_off(cut);
                 let head = std::mem::replace(&mut self.carry, tail);
-                out.push(head);
+                out.push((head, std::mem::take(&mut self.cr_open)));
                 self.search_from = 0;
             }
         }
     }
 
-    fn split_lines(&mut self, out: &mut Vec<String>) {
+    fn split_lines(&mut self, out: &mut Vec<(String, bool)>) {
         loop {
             let search_from = self.search_from.min(self.carry.len());
             let Some(rel) = self.carry[search_from..].find('\n') else {
@@ -787,21 +858,61 @@ impl LineDecoder {
             let rest = self.carry.split_off(pos + 1);
             let mut line = std::mem::replace(&mut self.carry, rest);
             trim_eol(&mut line);
-            out.push(line);
+            if line.contains('\r') {
+                line = collapse_cr(&line);
+            }
+            if self.cr_open && line.is_empty() {
+                // 前一块以独立 \r 收尾而紧随其后的 \n 只是完成 CRLF,保留已输出行并结束刷新态
+                self.cr_open = false;
+            } else {
+                out.push((line, std::mem::take(&mut self.cr_open)));
+            }
             self.search_from = 0;
         }
     }
 
-    fn flush_tail(&mut self, out: &mut Vec<String>) {
-        if !self.carry.is_empty() {
-            let mut line = std::mem::take(&mut self.carry);
-            trim_eol(&mut line);
-            if !line.is_empty() {
-                out.push(line);
-            }
+    fn flush_cr_updates(&mut self, out: &mut Vec<(String, bool)>) {
+        let Some(last_cr) = self.carry.rfind('\r') else {
+            return;
+        };
+        let tail = self.carry.split_off(last_cr + 1);
+        let head = std::mem::replace(&mut self.carry, tail);
+        let text = collapse_cr(&head);
+        if !text.is_empty() {
+            out.push((text, self.cr_open));
+            self.cr_open = true;
         }
         self.search_from = 0;
     }
+
+    #[cfg(test)]
+    fn flush_tail(&mut self, out: &mut Vec<String>) {
+        let mut events = Vec::new();
+        self.flush_tail_events(&mut events);
+        out.extend(events.into_iter().map(|(text, _)| text));
+    }
+
+    fn flush_tail_events(&mut self, out: &mut Vec<(String, bool)>) {
+        if !self.carry.is_empty() {
+            let mut line = std::mem::take(&mut self.carry);
+            trim_eol(&mut line);
+            if line.contains('\r') {
+                line = collapse_cr(&line);
+            }
+            if !line.is_empty() {
+                out.push((line, std::mem::take(&mut self.cr_open)));
+            }
+        }
+        self.cr_open = false;
+        self.search_from = 0;
+    }
+}
+
+fn collapse_cr(raw: &str) -> String {
+    raw.rsplit('\r')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn trim_eol(s: &mut String) {
@@ -814,18 +925,18 @@ fn trim_eol(s: &mut String) {
 async fn read_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     stream: Stream,
-    tx: mpsc::Sender<(Stream, String)>,
+    tx: mpsc::Sender<(Stream, String, bool)>,
 ) {
     let mut raw = vec![0u8; 8192];
     let mut dec = LineDecoder::new();
-    let mut lines: Vec<String> = Vec::with_capacity(64);
+    let mut lines: Vec<(String, bool)> = Vec::with_capacity(64);
     loop {
         match reader.read(&mut raw).await {
             Ok(0) => break,
             Ok(n) => {
-                dec.feed(&raw[..n], false, &mut lines);
-                for line in lines.drain(..) {
-                    if tx.send((stream, line)).await.is_err() {
+                dec.feed_events(&raw[..n], false, &mut lines);
+                for (line, replace) in lines.drain(..) {
+                    if tx.send((stream, line, replace)).await.is_err() {
                         return; // 下游(写入任务)已结束:进程退出或前端关闭
                     }
                 }
@@ -833,10 +944,10 @@ async fn read_stream<R: AsyncRead + Unpin>(
             Err(_) => break,
         }
     }
-    dec.feed(&[], true, &mut lines);
-    dec.flush_tail(&mut lines);
-    for line in lines.drain(..) {
-        let _ = tx.send((stream, line)).await;
+    dec.feed_events(&[], true, &mut lines);
+    dec.flush_tail_events(&mut lines);
+    for (line, replace) in lines.drain(..) {
+        let _ = tx.send((stream, line, replace)).await;
     }
 }
 
@@ -847,9 +958,9 @@ async fn batch_writer(
     run_id: String,
     command_name: String,
     alerts: Arc<Mutex<CommandAlerts>>,
-    mut rx: mpsc::Receiver<(Stream, String)>,
+    mut rx: mpsc::Receiver<(Stream, String, bool)>,
 ) {
-    let mut buf: Vec<(Stream, String)> = Vec::with_capacity(128);
+    let mut buf: Vec<(Stream, String, bool)> = Vec::with_capacity(128);
     let mut alert_deadline: Option<Instant> = None;
     loop {
         match timeout(Duration::from_millis(LOG_FLUSH_MS), rx.recv()).await {
@@ -931,23 +1042,36 @@ fn send_error_alert(
     });
 }
 
-fn flush_chunks(app: &AppHandle, pid: u32, run_id: &str, buf: &mut Vec<(Stream, String)>) {
+fn flush_chunks(app: &AppHandle, pid: u32, run_id: &str, buf: &mut Vec<(Stream, String, bool)>) {
     if buf.is_empty() {
         return;
     }
     let ts = now_ms();
     app.state::<mcp_logs::LogHistory>().push(run_id, ts, buf);
     let mut out_lines: Vec<String> = Vec::new();
+    let mut out_replace_first = false;
     let mut err_lines: Vec<String> = Vec::new();
-    for (stream, line) in buf.drain(..) {
-        match stream {
-            Stream::Out => out_lines.push(line),
-            Stream::Err => err_lines.push(line),
+    let mut err_replace_first = false;
+    for (stream, line, replace) in buf.drain(..) {
+        let (target_lines, target_replace_first) = match stream {
+            Stream::Out => (&mut out_lines, &mut out_replace_first),
+            Stream::Err => (&mut err_lines, &mut err_replace_first),
+        };
+        if replace {
+            if let Some(last) = target_lines.last_mut() {
+                *last = line;
+            } else {
+                *target_replace_first = true;
+                target_lines.push(line);
+            }
+        } else {
+            target_lines.push(line);
         }
     }
-    for (stream, lines) in
-        [(Stream::Out, out_lines), (Stream::Err, err_lines)]
-    {
+    for (stream, lines, replace_first) in [
+        (Stream::Out, out_lines, out_replace_first),
+        (Stream::Err, err_lines, err_replace_first),
+    ] {
         if lines.is_empty() {
             continue;
         }
@@ -957,6 +1081,7 @@ fn flush_chunks(app: &AppHandle, pid: u32, run_id: &str, buf: &mut Vec<(Stream, 
             stream: stream.as_str(),
             ts,
             lines,
+            replace_first,
         });
     }
 }
@@ -1370,6 +1495,47 @@ fn get_refreshed_environment() -> HashMap<String, String> {
     map
 }
 
+fn parse_dotenv(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    for raw_line in trimmed_bom.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export") {
+            if rest.starts_with(char::is_whitespace) {
+                line = rest.trim_start();
+            }
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        let key = line[..eq].trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let raw_val = line[eq + 1..].trim();
+        let val = if let Some(first @ ('"' | '\'')) = raw_val.chars().next() {
+            if let Some(end_idx) = raw_val[1..].find(first) {
+                &raw_val[1..1 + end_idx]
+            } else {
+                raw_val
+            }
+        } else if let Some(hash) = raw_val.find(" #").or_else(|| raw_val.find("\t#")) {
+            raw_val[..hash].trim_end()
+        } else {
+            raw_val
+        };
+        map.insert(key.to_owned(), val.to_owned());
+    }
+    map
+}
+
 #[tauri::command]
 async fn start_process(
     app: AppHandle,
@@ -1436,7 +1602,17 @@ fn start_process_core(
     command.env("COLORTERM", "truecolor");
     command.env("SPRING_OUTPUT_ANSI_ENABLED", "ALWAYS");
 
-    // 3. 自定义环境变量覆盖 (允许用户配置覆盖默认行为)
+    // 3. 可选加载工作目录 .env 文件 (优先级低于项目/命令显式配置)
+    if req.load_dot_env && !req.cwd.is_empty() {
+        let dotenv_path = Path::new(&req.cwd).join(".env");
+        if let Ok(content) = std::fs::read_to_string(&dotenv_path) {
+            for (k, v) in parse_dotenv(&content) {
+                command.env(k, v);
+            }
+        }
+    }
+
+    // 4. 自定义环境变量覆盖 (允许用户配置覆盖默认行为)
     for (k, v) in &req.env {
         command.env(k, v);
     }
@@ -1490,12 +1666,12 @@ fn start_process_core(
     };
     let info = process.info(pid);
     registry.0.lock().unwrap().insert(pid, process);
-    app.state::<mcp_logs::LogHistory>().register(run_id.clone(), identity);
+    app.state::<mcp_logs::LogHistory>().register(run_id.clone(), identity, command_name.clone());
     let _ = app.emit("proc:started", info);
 
     let stdout = child.stdout.take().expect("stdout 已声明为 piped");
     let stderr = child.stderr.take().expect("stderr 已声明为 piped");
-    let (tx, rx) = mpsc::channel::<(Stream, String)>(LOG_CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<(Stream, String, bool)>(LOG_CHANNEL_DEPTH);
     tokio::spawn(read_stream(stdout, Stream::Out, tx.clone()));
     tokio::spawn(read_stream(stderr, Stream::Err, tx.clone()));
     drop(tx);
@@ -1760,6 +1936,129 @@ async fn send_input(
     send_input_to_holder(stdin_holder, text, format!("进程 {pid} 的标准输入已关闭")).await
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPortSummary {
+    pub run_id: String,
+    pub project_id: String,
+    pub command_id: String,
+    pub command_name: String,
+    pub pid: u32,
+    pub ports: Vec<u16>,
+}
+
+fn collect_running_ports_core(
+    registry: &ProcessRegistry,
+    mut allowed: impl FnMut(&RunIdentity) -> bool,
+) -> Vec<RunPortSummary> {
+    let entries: Vec<(u32, RunIdentity, String, String, Arc<JobObject>)> = {
+        let guard = registry.0.lock().unwrap();
+        guard
+            .iter()
+            .filter(|(_, p)| allowed(&p.identity))
+            .map(|(&pid, p)| (pid, p.identity.clone(), p.run_id.clone(), p.command_name.clone(), p.job.clone()))
+            .collect()
+    };
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let tcp_by_pid = net_ports::list_listening_tcp_by_pid();
+    entries
+        .into_iter()
+        .map(|(root_pid, identity, run_id, command_name, job)| {
+            let mut ports = BTreeSet::new();
+            let mut pids = job.process_ids();
+            if !pids.contains(&root_pid) {
+                pids.push(root_pid);
+            }
+            for pid in pids {
+                if let Some(list) = tcp_by_pid.get(&pid) {
+                    ports.extend(list.iter().copied());
+                }
+            }
+            RunPortSummary {
+                run_id,
+                project_id: identity.project_id,
+                command_id: identity.command_id,
+                command_name,
+                pid: root_pid,
+                ports: ports.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+fn managed_pid_maps(registry: &ProcessRegistry) -> (HashMap<u32, net_ports::ManagedMeta>, HashSet<u32>) {
+    let entries: Vec<(u32, String, String, Arc<JobObject>)> = {
+        let guard = registry.0.lock().unwrap();
+        guard
+            .iter()
+            .map(|(&pid, p)| (pid, p.run_id.clone(), p.command_name.clone(), p.job.clone()))
+            .collect()
+    };
+    let mut meta_map = HashMap::new();
+    let mut pids_set = HashSet::new();
+    for (root_pid, run_id, command_name, job) in entries {
+        let meta = net_ports::ManagedMeta {
+            run_id,
+            command_name,
+        };
+        let mut pids = job.process_ids();
+        if !pids.contains(&root_pid) {
+            pids.push(root_pid);
+        }
+        for pid in pids {
+            pids_set.insert(pid);
+            meta_map.insert(pid, meta.clone());
+        }
+    }
+    (meta_map, pids_set)
+}
+
+fn inspect_port_core(
+    registry: &ProcessRegistry,
+    port: u16,
+) -> Result<Vec<net_ports::PortOccupant>, String> {
+    let (managed, _) = managed_pid_maps(registry);
+    net_ports::inspect_port(port, &managed)
+}
+
+fn kill_port_process_core(
+    registry: &ProcessRegistry,
+    port: u16,
+    pid: u32,
+) -> Result<(), String> {
+    let (_, managed_pids) = managed_pid_maps(registry);
+    net_ports::kill_port_occupant(port, pid, &managed_pids)
+}
+
+#[tauri::command]
+async fn get_running_ports(registry: State<'_, ProcessRegistry>) -> Result<HashMap<String, Vec<u16>>, String> {
+    let reg = registry.inner();
+    let summaries = collect_running_ports_core(reg, |_| true);
+    Ok(summaries
+        .into_iter()
+        .map(|s| (s.run_id, s.ports))
+        .collect())
+}
+
+#[tauri::command]
+async fn inspect_port(
+    registry: State<'_, ProcessRegistry>,
+    port: u16,
+) -> Result<Vec<net_ports::PortOccupant>, String> {
+    inspect_port_core(&registry, port)
+}
+
+#[tauri::command]
+async fn kill_port_process(
+    registry: State<'_, ProcessRegistry>,
+    port: u16,
+    pid: u32,
+) -> Result<(), String> {
+    kill_port_process_core(&registry, port, pid)
+}
+
 #[tauri::command]
 fn list_running(registry: State<'_, ProcessRegistry>) -> Vec<RunningInfo> {
     list_running_core(&registry, |_| true)
@@ -1809,8 +2108,8 @@ mod tests {
     fn error_alert_can_be_changed_while_running_and_stops_cleanly() {
         let mut state = CommandAlerts::default();
         let now = Instant::now();
-        let first = [(Stream::Out, "error CS1002: ; expected".to_owned())];
-        let next = [(Stream::Err, "Unhandled exception. Test exception".to_owned())];
+        let first = [(Stream::Out, "error CS1002: ; expected".to_owned(), false)];
+        let next = [(Stream::Err, "Unhandled exception. Test exception".to_owned(), false)];
         assert!(state.collect(&first, now).is_none());
         state.set_enabled(true);
         let (generation, alert) = state.collect(&first, now).unwrap();
@@ -1932,6 +2231,41 @@ mod tests {
         assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
     }
 
+    #[test]
+    fn cr_progress_updates_overwrite_in_place_without_breaking_split_crlf() {
+        let mut dec = LineDecoder::new();
+        let mut events = Vec::new();
+        dec.feed_events(b"10%\r", false, &mut events);
+        dec.feed_events(b"20%\r", false, &mut events);
+        dec.feed_events(b"Done\n", false, &mut events);
+        assert_eq!(
+            events,
+            vec![
+                ("10%".to_string(), false),
+                ("20%".to_string(), true),
+                ("Done".to_string(), true),
+            ]
+        );
+
+        let mut split_crlf = LineDecoder::new();
+        let mut crlf_events = Vec::new();
+        split_crlf.feed_events(b"a\r", false, &mut crlf_events);
+        split_crlf.feed_events(b"\nb\r\n", false, &mut crlf_events);
+        assert_eq!(
+            crlf_events,
+            vec![("a".to_string(), false), ("b".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn parses_dotenv_comments_quotes_and_export() {
+        let parsed = parse_dotenv("\u{feff}# comment\nexport PORT=8080\nNAME=\"hello world\" # inline\nEMPTY=\nINVALID KEY=1\n");
+        assert_eq!(parsed.get("PORT").map(String::as_str), Some("8080"));
+        assert_eq!(parsed.get("NAME").map(String::as_str), Some("hello world"));
+        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+        assert!(!parsed.contains_key("INVALID KEY"));
+    }
+
     #[tokio::test]
     async fn read_stream_captures_process_output() {
         let mut child = Command::new("cmd")
@@ -1945,7 +2279,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         tokio::spawn(read_stream(stdout, Stream::Out, tx));
         let mut lines = Vec::new();
-        while let Some((_, line)) = rx.recv().await {
+        while let Some((_, line, _)) = rx.recv().await {
             lines.push(line);
         }
         child.wait().await.unwrap();
@@ -1966,7 +2300,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         tokio::spawn(read_stream(stdout, Stream::Out, tx));
         let mut lines = Vec::new();
-        while let Some((_, line)) = rx.recv().await {
+        while let Some((_, line, _)) = rx.recv().await {
             lines.push(line);
         }
         child.wait().await.unwrap();
@@ -2238,7 +2572,10 @@ pub fn run() {
             open_dir_in_explorer,
             open_browser,
             list_fonts,
-            send_input
+            send_input,
+            get_running_ports,
+            inspect_port,
+            kill_port_process
         ])
         .setup(|app| {
             // 品牌图标: 显式从打包内联资源解码 PNG, 规避 Windows 开发环境 PE 资源表查询失败导致 None

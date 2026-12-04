@@ -31,6 +31,7 @@ import {
   isTaskCommand,
   notify,
   persist,
+  portsOfKey,
   removeCommand,
   removeProject,
   reorderCommands,
@@ -81,6 +82,17 @@ function portNumberOf(cmd) {
   if (!cmd) return "";
   const m = cmd.match(/(?:--port[=\s]|:|-p\s+|PORT=|port=)(\d{2,5})/i);
   return m ? m[1] : "";
+}
+
+function portsOfCommand(command) {
+  const live = portsOfKey(keyOf(command));
+  if (live.length > 0) return live.map(String);
+  const guessed = portNumberOf(command?.cmd);
+  return guessed ? [guessed] : [];
+}
+
+function primaryPortOf(command) {
+  return portsOfCommand(command)[0] ?? "";
 }
 
 function onPortClick(port) {
@@ -149,8 +161,7 @@ const visibleCommands = computed(() => {
       const matchPipe =
         cmd.pipeline?.imageName?.toLowerCase().includes(q) ||
         cmd.pipeline?.repoDir?.toLowerCase().includes(q);
-      const port = portNumberOf(cmd.cmd);
-      const matchPort = port && port.includes(q);
+      const matchPort = portsOfCommand(cmd).some((p) => p.includes(q));
       return matchProject || matchName || matchCmd || matchPipe || matchPort;
     }
 
@@ -301,7 +312,7 @@ function onProjectMoreClick(e) {
 function openCmdMenu(e, command) {
   const runId = runningOf(keyOf(command))?.runId;
   const isRunning = runId != null;
-  const port = portNumberOf(command.cmd);
+  const port = primaryPortOf(command);
   const saveDir = effectiveSaveDir(props.project, command);
   const isOpenableSave = saveDir && !saveDir.startsWith("/") && !saveDir.startsWith("~");
 
@@ -540,14 +551,14 @@ function onCmdDrop(e, targetCommand) {
         <!-- 命令名 -->
         <span class="cmd-name" :title="command.cmd">{{ command.name }}</span>
 
-        <!-- 端口徽章 (点击可直接在浏览器打开) -->
+        <!-- 端口徽章 (优先展示作业树真实监听端口，点击可直接在浏览器打开) -->
         <span
-          v-if="portNumberOf(command.cmd)"
+          v-if="primaryPortOf(command)"
           class="cmd-port-badge"
-          title="点击在默认浏览器中打开 http://localhost:..."
-          @click.stop="onPortClick(portNumberOf(command.cmd))"
+          :title="`监听端口 ${portsOfCommand(command).map((p) => `:${p}`).join(', ')} — 点击打开 http://localhost:${primaryPortOf(command)}`"
+          @click.stop="onPortClick(primaryPortOf(command))"
         >
-          :{{ portNumberOf(command.cmd) }}
+          :{{ primaryPortOf(command) }}<template v-if="portsOfCommand(command).length > 1">+{{ portsOfCommand(command).length - 1 }}</template>
         </span>
 
         <!-- 智能清洗后的纯净命令摘要 (去除冗余 JVM 内存参数) -->

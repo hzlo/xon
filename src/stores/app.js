@@ -124,6 +124,8 @@ export const store = {
   config: reactive({ version: 1, groups: [], projects: [], scenarios: [], settings: { ...DEFAULT_SETTINGS } }),
   /** runId → RunningInfo + 命令 key */
   running: reactive(new Map()),
+  /** runId → 作业树真实监听的 TCP 端口数组 */
+  portsByRun: reactive(new Map()),
   /** 通过方案启动的方案 ID 集合(用于控制标题栏方案停止按钮) */
   launchedScenarioIds: ref(new Set()),
   /** 运行方案列表(引用 config.scenarios,单独暴露便于模板使用) */
@@ -187,8 +189,57 @@ export function runningOf(key) {
   return latest;
 }
 
-export function selectCommand(key) {
-  store.explicitRunId.value = null;
+export function portsOfKey(key) {
+  const runId = runningOf(key)?.runId;
+  if (!runId) return [];
+  return store.portsByRun.get(runId) ?? [];
+}
+
+let portsPollTimer = null;
+let portsProbeTimer = null;
+
+export async function refreshRunningPorts() {
+  if (store.running.size === 0) {
+    store.portsByRun.clear();
+    return;
+  }
+  try {
+    const map = await api.getRunningPorts();
+    for (const key of [...store.portsByRun.keys()]) {
+      if (!(key in map)) store.portsByRun.delete(key);
+    }
+    for (const [runId, ports] of Object.entries(map)) {
+      if (Array.isArray(ports) && ports.length > 0) {
+        store.portsByRun.set(runId, ports);
+      } else {
+        store.portsByRun.delete(runId);
+      }
+    }
+  } catch {
+    // 轮询失败时保持上次状态，不打扰用户
+  }
+}
+
+function syncPortsPolling() {
+  if (store.running.size > 0) {
+    if (portsPollTimer == null) {
+      portsPollTimer = setInterval(refreshRunningPorts, 2500);
+    }
+  } else {
+    if (portsPollTimer != null) {
+      clearInterval(portsPollTimer);
+      portsPollTimer = null;
+    }
+    if (portsProbeTimer != null) {
+      clearTimeout(portsProbeTimer);
+      portsProbeTimer = null;
+    }
+    store.portsByRun.clear();
+  }
+}
+
+export function selectCommand(key, explicitRunId = null) {
+  store.explicitRunId.value = explicitRunId;
   store.selectedKey.value = key;
 }
 
@@ -231,8 +282,15 @@ function queueLog(chunk) {
       }
     }
   }
-  for (const text of chunk.lines) {
-    pending.push({ id: ++lineIdSeq, stream: chunk.stream, ts: chunk.ts, text });
+  const lines = chunk.lines ?? [];
+  for (let i = 0; i < lines.length; i++) {
+    pending.push({
+      id: ++lineIdSeq,
+      stream: chunk.stream,
+      ts: chunk.ts,
+      text: lines[i],
+      replace: i === 0 && chunk.replaceFirst === true,
+    });
   }
   if (pending.length > MAX_PENDING_LINES) pending.splice(0, pending.length - MAX_PENDING_LINES);
   if (flushTimer == null) flushTimer = setTimeout(flushLogs, LOG_FLUSH_MS);
@@ -245,11 +303,63 @@ function flushRunLogs(runId) {
   if (!buf || !pending) return;
   pendingByRun.delete(runId);
   const from = Math.max(0, pending.length - MAX_LOG_LINES);
-  const overflow = buf.length + pending.length - from - MAX_LOG_LINES;
+  let startAppend = from;
+  for (let i = from; i < pending.length; i++) {
+    const item = pending[i];
+    if (item.replace) {
+      let replaced = false;
+      for (let j = buf.length - 1; j >= 0; j--) {
+        if (buf[j].stream === "sys") break;
+        if (buf[j].stream === item.stream) {
+          buf[j] = { id: item.id, stream: item.stream, ts: item.ts, text: item.text };
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        buf.push({ id: item.id, stream: item.stream, ts: item.ts, text: item.text });
+      }
+      startAppend = i + 1;
+    } else {
+      break;
+    }
+  }
+  const restCount = pending.length - startAppend;
+  if (restCount <= 0) return;
+  const overflow = buf.length + restCount - MAX_LOG_LINES;
   if (overflow > 0) buf.splice(0, overflow);
-  // 分段追加，以免超长数组触发实参数量上限。
-  for (let i = from; i < pending.length; i += 1024) {
-    buf.push(...pending.slice(i, i + 1024));
+  // 分段追加，以免超长数组触发实参数量上限；同时处理队列后半段可能出现的原地替换。
+  let hasInlineReplace = false;
+  for (let i = startAppend; i < pending.length; i++) {
+    if (pending[i].replace) {
+      hasInlineReplace = true;
+      break;
+    }
+  }
+  if (!hasInlineReplace) {
+    const clean = pending.slice(startAppend).map(({ id, stream, ts, text }) => ({ id, stream, ts, text }));
+    for (let i = 0; i < clean.length; i += 1024) {
+      buf.push(...clean.slice(i, i + 1024));
+    }
+    return;
+  }
+  for (let i = startAppend; i < pending.length; i++) {
+    const item = pending[i];
+    let replaced = false;
+    if (item.replace) {
+      for (let j = buf.length - 1; j >= 0; j--) {
+        if (buf[j].stream === "sys") break;
+        if (buf[j].stream === item.stream) {
+          buf[j] = { id: item.id, stream: item.stream, ts: item.ts, text: item.text };
+          replaced = true;
+          break;
+        }
+      }
+    }
+    if (!replaced) {
+      if (buf.length >= MAX_LOG_LINES) buf.shift();
+      buf.push({ id: item.id, stream: item.stream, ts: item.ts, text: item.text });
+    }
   }
 }
 
@@ -514,6 +624,8 @@ export function mcpCommandVersion(projectId, commandId) {
   return JSON.stringify([
     loc.project.dir,
     loc.project.saveDir,
+    loc.project.env ?? {},
+    !!loc.project.loadDotEnv,
     loc.command.cmd,
     loc.command.stopCmd,
     loc.command.shell,
@@ -593,6 +705,8 @@ export function addProject(spec) {
     gitTunnel: form.gitTunnel || "",
     remoteSaveDir: form.remoteSaveDir || "",
     remotePublicUrl: form.remotePublicUrl || "",
+    env: form.env ?? {},
+    loadDotEnv: form.loadDotEnv === true,
     collapsed: false,
     commands: [],
   };
@@ -601,7 +715,7 @@ export function addProject(spec) {
   return project;
 }
 
-export function updateProject(project, { name, dir, saveDir, sshHost, gitTunnel, remoteSaveDir, remotePublicUrl }) {
+export function updateProject(project, { name, dir, saveDir, sshHost, gitTunnel, remoteSaveDir, remotePublicUrl, env, loadDotEnv }) {
   project.name = name;
   project.dir = dir;
   if (saveDir !== undefined) project.saveDir = saveDir;
@@ -609,6 +723,8 @@ export function updateProject(project, { name, dir, saveDir, sshHost, gitTunnel,
   if (gitTunnel !== undefined) project.gitTunnel = gitTunnel;
   if (remoteSaveDir !== undefined) project.remoteSaveDir = remoteSaveDir;
   if (remotePublicUrl !== undefined) project.remotePublicUrl = remotePublicUrl;
+  if (env !== undefined) project.env = env;
+  if (loadDotEnv !== undefined) project.loadDotEnv = !!loadDotEnv;
   persist();
 }
 
@@ -804,7 +920,13 @@ function registerRun(info, fromSnapshot = false) {
   if (!terminal) store.running.set(runId, entry);
   appendSysLine(runId, `— 已启动:PID ${info.pid} —`, info.startedAtMs);
   flushRunLogs(runId);
-  if (terminal?.exit) finishRun(entry, terminal.exit);
+  if (terminal?.exit) {
+    finishRun(entry, terminal.exit);
+  } else {
+    syncPortsPolling();
+    clearTimeout(portsProbeTimer);
+    portsProbeTimer = setTimeout(refreshRunningPorts, 650);
+  }
 }
 
 function recordExit(exit) {
@@ -819,6 +941,8 @@ function finishRun(entry, exit) {
   const { runId, key } = entry;
   terminalRuns.set(runId, null);
   store.running.delete(runId);
+  store.portsByRun.delete(runId);
+  syncPortsPolling();
   if (store.explicitRunId.value === runId) store.explicitRunId.value = null;
   if (store.lastRunByCommand.get(key)?.runId === runId) {
     store.lastExitByCommand.set(key, { code: exit.code, durationMs: exit.durationMs, atMs: Date.now() });
@@ -879,7 +1003,7 @@ async function startCommandCore(project, command) {
       notifyOnError: command.notifyOnError === true,
     };
   } else {
-    const env = { ...(command.env ?? {}) };
+    const env = { ...(project?.env ?? {}), ...(command.env ?? {}) };
     if (project?.saveDir && !("XON_SAVE_DIR" in env)) {
       env.XON_SAVE_DIR = project.saveDir;
     }
@@ -892,6 +1016,7 @@ async function startCommandCore(project, command) {
       shell: command.shell || "cmd",
       cwd: command.cwd || project.dir || "",
       env,
+      loadDotEnv: project?.loadDotEnv === true,
       notifyOnError: command.notifyOnError === true,
     };
   }
@@ -925,6 +1050,8 @@ async function stopRunCore(runId) {
     if (stopped === false && store.running.has(runId)) {
       terminalRuns.set(runId, { missing: entry });
       store.running.delete(runId);
+  store.portsByRun.delete(runId);
+  syncPortsPolling();
       if (store.explicitRunId.value === runId) store.explicitRunId.value = null;
       dropSupersededLogs(entry);
       pruneStoppedScenarios();
@@ -1165,6 +1292,22 @@ export function addScenario(name, items) {
 export function updateScenario(scenario, name, items) {
   scenario.name = name;
   scenario.items = items;
+  persist();
+}
+
+export function duplicateScenario(scenario) {
+  if (!scenario) return null;
+  const items = (scenario.items ?? []).map((it) => ({ ...it }));
+  const cloned = addScenario(`${scenario.name} (副本)`, items);
+  notify(`已复制方案「${cloned.name}」`);
+  return cloned;
+}
+
+export function reorderScenarios(fromIndex, toIndex) {
+  const list = store.config.scenarios ?? [];
+  if (fromIndex < 0 || toIndex < 0 || fromIndex >= list.length || toIndex >= list.length || fromIndex === toIndex) return;
+  const [moved] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, moved);
   persist();
 }
 

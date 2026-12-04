@@ -338,6 +338,9 @@ const RESTART: &str = "restart";
 const STOP_ALL: &str = "stop_all";
 const SEND_INPUT: &str = "send_input";
 const GET_LOGS: &str = "get_logs";
+const GET_ERRORS: &str = "get_errors";
+const LIST_PORTS: &str = "list_ports";
+const KILL_PORT_PROCESS: &str = "kill_port_process";
 const LIST_SCENARIOS: &str = "list_scenarios";
 const CREATE_SCENARIO: &str = "create_scenario";
 const UPDATE_SCENARIO: &str = "update_scenario";
@@ -427,7 +430,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             CREATE_PROJECT,
-            "Create an XON project with optional local directory, artifact output directory, and default remote SSH/Docker build fields.",
+            "Create an XON project with optional local directory, artifact output directory, shared environment variables, .env loading, and default remote SSH/Docker build fields.",
             json!({
                 "name": str_t,
                 "dir": str_t,
@@ -435,7 +438,9 @@ fn tools() -> Vec<Value> {
                 "sshHost": str_t,
                 "gitTunnel": str_t,
                 "remoteSaveDir": str_t,
-                "remotePublicUrl": str_t
+                "remotePublicUrl": str_t,
+                "env": env_schema,
+                "loadDotEnv": bool_t
             }),
             &["name"],
             false,
@@ -453,7 +458,9 @@ fn tools() -> Vec<Value> {
                 "sshHost": str_t,
                 "gitTunnel": str_t,
                 "remoteSaveDir": str_t,
-                "remotePublicUrl": str_t
+                "remotePublicUrl": str_t,
+                "env": env_schema,
+                "loadDotEnv": bool_t
             }),
             &["projectId"],
             false,
@@ -584,6 +591,41 @@ fn tools() -> Vec<Value> {
             &["runId"],
             true,
             false,
+            true,
+        ),
+        tool(
+            GET_ERRORS,
+            "Get aggregated error alerts and recent context lines across authorized XON runs (or for a specific runId).",
+            json!({
+                "runId": str_t,
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            }),
+            &[],
+            true,
+            false,
+            true,
+        ),
+        tool(
+            LIST_PORTS,
+            "List listening TCP ports for XON-managed running services, or inspect which process currently occupies a specific TCP port.",
+            json!({
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }),
+            &[],
+            true,
+            false,
+            true,
+        ),
+        tool(
+            KILL_PORT_PROCESS,
+            "Terminate a stray external (non-XON-managed) Windows process currently listening on the specified TCP port.",
+            json!({
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "pid": { "type": "integer", "minimum": 1, "maximum": u32::MAX }
+            }),
+            &["port", "pid"],
+            false,
+            true,
             true,
         ),
         tool(
@@ -722,6 +764,29 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ErrorsArgs {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ListPortsArgs {
+        #[serde(default)]
+        port: Option<u16>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct KillPortProcessArgs {
+        port: u16,
+        pid: u32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct CreateProjectArgs {
         name: String,
         #[serde(default, deserialize_with = "null_as_default")]
@@ -736,6 +801,10 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
         remote_save_dir: String,
         #[serde(default, deserialize_with = "null_as_default")]
         remote_public_url: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        env: HashMap<String, String>,
+        #[serde(default, deserialize_with = "null_as_default")]
+        load_dot_env: bool,
     }
 
     #[derive(Deserialize)]
@@ -756,6 +825,10 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
         remote_save_dir: Option<String>,
         #[serde(default)]
         remote_public_url: Option<String>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+        #[serde(default)]
+        load_dot_env: Option<bool>,
     }
 
     #[derive(Deserialize)]
@@ -861,6 +934,8 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
                 git_tunnel: args.git_tunnel,
                 remote_save_dir: args.remote_save_dir,
                 remote_public_url: args.remote_public_url,
+                env: args.env,
+                load_dot_env: args.load_dot_env,
             }
         }
         UPDATE_PROJECT => {
@@ -874,6 +949,8 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
                 git_tunnel: args.git_tunnel,
                 remote_save_dir: args.remote_save_dir,
                 remote_public_url: args.remote_public_url,
+                env: args.env,
+                load_dot_env: args.load_dot_env,
             }
         }
         DELETE_PROJECT => {
@@ -964,6 +1041,24 @@ fn tool_request(name: &str, raw: &str) -> Result<Request, String> {
                 limit: args.limit,
             }
         }
+        GET_ERRORS => {
+            let args: ErrorsArgs = object(raw)?;
+            Request::GetErrors {
+                run_id: args.run_id,
+                limit: args.limit,
+            }
+        }
+        LIST_PORTS => {
+            let args: ListPortsArgs = object(raw)?;
+            Request::ListPorts { port: args.port }
+        }
+        KILL_PORT_PROCESS => {
+            let args: KillPortProcessArgs = object(raw)?;
+            Request::KillPortProcess {
+                port: args.port,
+                pid: args.pid,
+            }
+        }
         LIST_SCENARIOS => {
             object::<NoArgs>(raw)?;
             Request::ListScenarios
@@ -1045,7 +1140,7 @@ mod tests {
         let Action::Reply(list_val) = list else {
             panic!("expected tools list");
         };
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 25);
     }
 
     #[test]
