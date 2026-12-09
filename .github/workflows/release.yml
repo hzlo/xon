@@ -7,9 +7,9 @@ name: Release XON
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布版本标签 (例如 v0.1.15)'
+        description: '发布版本标签 (例如 v0.2.0)'
         required: false
-        default: 'v0.1.15'
+        default: 'v0.2.0'
 
 jobs:
   release:
@@ -32,52 +32,48 @@ jobs:
             $tag = "${{ inputs.tag }}"
           }
           if ($tag -eq "main" -or $tag -eq "") {
-            $tag = "v0.1.15"
+            $tag = "v0.2.0"
           }
           Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "Releasing version: $tag"
-
-      - name: 安装 Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: 'npm'
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust 编译缓存
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
 
-      - name: 安装前端依赖
-        run: npm ci
+      - name: 运行工作区单元测试
+        run: cargo test --locked --workspace
 
-      # Tauri CLI 2.12 默认构建并收录 Cargo 的多个 bin；xon 是主程序，xon-mcp 是辅助程序。
-      - name: 构建并创建 GitHub Release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        with:
-          tagName: ${{ steps.version.outputs.tag }}
-          releaseName: 'XON ${{ steps.version.outputs.tag }}'
-          releaseDraft: false
-          prerelease: false
+      - name: 构建 Release 可执行文件 (GPUI + MCP)
+        run: cargo build --release --locked -p xon-gpui -p xon-mcp
 
-      - name: 打包免安装便携版 (Portable ZIP)
+      - name: 组装发布产物
         shell: pwsh
         run: |
-          $executables = @(
-            'src-tauri/target/release/xon.exe'
-            'src-tauri/target/release/xon-mcp.exe'
-          )
-          $missingExecutables = @($executables | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
-          if ($missingExecutables.Count -gt 0) {
-            throw "缺少便携版可执行文件: $($missingExecutables -join ', ')"
-          }
-          Compress-Archive -LiteralPath $executables -DestinationPath "xon-portable-windows-x64.zip" -Force
-          gh release upload ${{ steps.version.outputs.tag }} xon-portable-windows-x64.zip --clobber
+          $distDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          Copy-Item -LiteralPath "target/release/xon-gpui.exe" -Destination "$distDir/xon.exe" -Force
+          Copy-Item -LiteralPath "target/release/xon-mcp.exe" -Destination "$distDir/xon-mcp.exe" -Force
+          Copy-Item -LiteralPath "target/release/xon-gpui.exe" -Destination "xon-windows-x64.exe" -Force
+
+          Compress-Archive -LiteralPath "$distDir/xon.exe", "$distDir/xon-mcp.exe" -DestinationPath "xon-portable-windows-x64.zip" -Force
+
+      - name: 创建或更新 GitHub Release
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $assets = @(
+            "xon-portable-windows-x64.zip"
+            "xon-windows-x64.exe"
+          )
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "XON $tag" --generate-notes
+          }

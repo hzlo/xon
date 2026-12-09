@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/xon-core", "crates/xon-gpui", "crates/xon-mcp"]
+exclude = ["src-tauri"]
+
+# 磁盘预算控制：Windows MSVC 下关闭 dev 调试符号与增量缓存，避免生成十余 GB 的 PDB 文件
+# 同时为第三方图形与排版依赖开启 opt-level = 2，保障 GPUI / Taffy 动画满帧流畅
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = true
