@@ -11,5 +11,6 @@ pub mod model;
 pub mod net_ports;
 pub mod pipeline;
 pub mod process;
+pub mod updater;
 
 pub use model::*;

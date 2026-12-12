@@ -81,7 +81,7 @@ impl XonApp {
             // 1. 顶部搜索与新建项目栏
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(px(36.))
                     .px_2p5()
                     .gap_1p5()
                     .items_center()
@@ -91,14 +91,12 @@ impl XonApp {
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .h(px(26.))
+                            .h(px(24.))
                             .px_2()
                             .gap_1p5()
                             .items_center()
-                            .rounded(px(7.))
+                            .rounded(px(6.))
                             .bg(p.bg_surface)
-                            .border_1()
-                            .border_color(p.border)
                             .child(Icon::new(IconName::Search).xsmall().text_color(p.text_muted))
                             .child(
                                 div()
@@ -274,8 +272,9 @@ impl XonApp {
                             .into_any_element()
                     } else {
                         v_flex()
-                            .p_2()
-                            .gap_1p5()
+                            .px_1p5()
+                            .py_1()
+                            .gap(px(2.))
                             .children(visible_projects.into_iter().map(|(p_idx, proj, cmds)| {
                                 self.render_project_card(p_idx, proj, cmds, is_filtering, window, cx)
                             }))
@@ -285,7 +284,7 @@ impl XonApp {
             // 4. 侧栏底部汇总条
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(24.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -355,10 +354,13 @@ impl XonApp {
             .py(px(2.))
             .gap_1()
             .items_center()
-            .rounded(px(999.))
-            .border_1()
-            .border_color(if active { p.accent } else { p.border })
-            .bg(if active { p.accent_soft } else { p.bg_surface })
+            .rounded(px(5.))
+            .bg(if active {
+                p.bg_selected
+            } else {
+                rgba(0x00000000).into()
+            })
+            .hover(|s| if active { s } else { s.bg(p.bg_hover) })
             .text_xs()
             .text_color(if active { p.text } else { p.text_muted })
             .cursor_pointer()
@@ -371,7 +373,7 @@ impl XonApp {
                 cx.notify();
             }))
             .when_some(dot_color, |row, c| {
-                row.child(div().size(px(6.)).rounded_full().bg(c))
+                row.child(div().size(px(5.)).rounded_full().bg(c))
             })
             .child(label.to_owned())
     }
@@ -417,23 +419,21 @@ impl XonApp {
         let view = cx.entity();
         let proj_menu = proj.clone();
         let total_projects = self.config.projects.len();
+        let proj_group = SharedString::from(format!("proj-grp-{}", proj.id));
 
         v_flex()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.bg_canvas)
-            .overflow_hidden()
-            // 项目头行
+            .w_full()
+            // 项目头行（扁平树节点，无外框卡片）
             .child(
                 h_flex()
                     .id(SharedString::from(format!("proj-hdr-{}", proj.id)))
-                    .h(px(30.))
-                    .px_2()
-                    .gap_1p5()
+                    .group(proj_group.clone())
+                    .h(px(26.))
+                    .px_1p5()
+                    .gap_1()
                     .items_center()
                     .justify_between()
-                    .bg(p.bg_header)
+                    .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(p.bg_hover))
                     .on_click({
@@ -461,7 +461,7 @@ impl XonApp {
                             .child(
                                 Icon::new(IconName::ChevronRight)
                                     .xsmall()
-                                    .text_color(p.text_muted)
+                                    .text_color(p.text_subtle)
                                     .rotate(percentage(expand_progress * 0.25)),
                             )
                             .child(
@@ -471,33 +471,37 @@ impl XonApp {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(p.text)
                                     .truncate()
                                     .child(proj.name.clone()),
                             )
                             .when(running_in_proj > 0, |row| {
                                 row.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(p.success_soft)
-                                        .text_xs()
-                                        .text_color(p.success)
-                                        .child(format!("{running_in_proj}")),
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(div().size(px(5.)).rounded_full().bg(p.success))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.success)
+                                                .child(format!("{running_in_proj}")),
+                                        ),
                                 )
                             })
                             .when(err_in_proj > 0, |row| {
                                 row.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(p.error_soft)
-                                        .text_xs()
-                                        .text_color(p.error)
-                                        .child(format!("{err_in_proj}")),
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(div().size(px(5.)).rounded_full().bg(p.error))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.error)
+                                                .child(format!("{err_in_proj}")),
+                                        ),
                                 )
                             }),
                     )
@@ -505,6 +509,8 @@ impl XonApp {
                         h_flex()
                             .gap(px(2.))
                             .items_center()
+                            .opacity(0.0)
+                            .group_hover(proj_group, |s| s.opacity(1.0))
                             .child(
                                 Button::new(SharedString::from(format!("add-cmd-{}", proj.id)))
                                     .ghost()
@@ -558,17 +564,19 @@ impl XonApp {
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .p_1()
-                        .gap(px(2.))
+                        .pt(px(1.))
+                        .pb(px(2.))
+                        .gap(px(1.))
                         .opacity(expand_progress)
                         .when(cmds.is_empty(), |list| {
                             list.child(
                                 div()
-                                    .px_3()
-                                    .py_2()
+                                    .pl(px(24.))
+                                    .pr_2()
+                                    .py_1()
                                     .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("暂无命令 — 点击右侧 + 添加"),
+                                    .text_color(p.text_subtle)
+                                    .child("暂无命令 — 右键或悬停 + 添加"),
                             )
                         })
                         .children(cmds.into_iter().map(|(c_idx, cmd)| {
@@ -603,16 +611,22 @@ impl XonApp {
         } else if !is_running && exit.is_some() && is_task {
             p.accent
         } else {
-            p.border_strong
+            p.text_subtle
         };
 
         let snippet = clean_cmd_snippet(&cmd.cmd, Some(&cmd));
-        let subtitle = if let Some(r) = run {
-            format!("运行 {}", format_duration(self.now_ms.saturating_sub(r.started_at_ms)))
+        let status_hint = if let Some(r) = run {
+            Some((
+                format_duration(self.now_ms.saturating_sub(r.started_at_ms)),
+                p.success,
+            ))
         } else if is_err {
-            format!("退出码 {}", exit.and_then(|e| e.code).unwrap_or(-1))
+            Some((
+                format!("exit {}", exit.and_then(|e| e.code).unwrap_or(-1)),
+                p.error,
+            ))
         } else {
-            snippet
+            None
         };
 
         let ports = self.ports_for_key(&key, &cmd.cmd);
@@ -622,18 +636,21 @@ impl XonApp {
         let cmd_clone = cmd.clone();
         let total_cmds = proj.commands.len();
         let view = cx.entity();
+        let row_group = SharedString::from(format!("cmd-grp-{key}"));
 
         h_flex()
             .id(SharedString::from(format!("cmd-row-{key}")))
+            .group(row_group.clone())
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px_2()
-            .py_1()
-            .gap_2()
+            .h(px(26.))
+            .pl(px(22.))
+            .pr_1p5()
+            .gap_1p5()
             .items_center()
             .justify_between()
-            .rounded(px(6.))
+            .rounded(px(5.))
             .cursor_pointer()
             .bg(if is_selected {
                 p.bg_selected
@@ -659,16 +676,16 @@ impl XonApp {
                     is_running,
                 )
             })
-            // 左侧状态点与标题/副标题
+            // 左侧状态点、图标与名称（单行紧凑 IDE 树风格）
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
                     .child({
                         let dot = div()
-                            .size(px(7.))
+                            .size(px(5.))
                             .rounded_full()
                             .flex_shrink_0()
                             .bg(dot_color);
@@ -677,7 +694,6 @@ impl XonApp {
                                 SharedString::from(format!("sb-dot-{key}")),
                                 Animation::new(Duration::from_millis(1600))
                                     .repeat()
-                                    .with_max_fps(30.0)
                                     .with_easing(pulsating_between(0.35, 1.0)),
                                 |el, alpha| el.opacity(alpha),
                             )
@@ -698,69 +714,65 @@ impl XonApp {
                         .text_color(if is_selected { p.accent } else { p.text_muted }),
                     )
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_shrink_1()
-                                            .text_xs()
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(cmd.name.clone()),
-                                    )
-                                    .children(ports.into_iter().take(2).map(|(port, live)| {
-                                        let url = format!("http://localhost:{port}");
-                                        div()
-                                            .id(SharedString::from(format!("sb-port-{key}-{port}")))
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .bg(if live { p.success_soft } else { p.bg_surface })
-                                            .text_xs()
-                                            .text_color(if live { p.success } else { p.text_muted })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                if let Err(e) = open_browser(&url) {
-                                                    this.notify_err(e, Some(window), cx);
-                                                }
-                                            }))
-                                            .child(format!(":{port}"))
-                                    })),
-                            )
-                            .when(!subtitle.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(if is_running {
-                                            p.success
-                                        } else if is_err {
-                                            p.error
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .truncate()
-                                        .child(subtitle),
-                                )
-                            }),
-                    ),
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(145.))
+                            .text_sm()
+                            .text_color(p.text)
+                            .truncate()
+                            .child(cmd.name.clone()),
+                    )
+                    .children(ports.into_iter().take(2).map(|(port, live)| {
+                        let url = format!("http://localhost:{port}");
+                        div()
+                            .id(SharedString::from(format!("sb-port-{key}-{port}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.))
+                            .when(live, |el| el.bg(p.success_soft))
+                            .text_xs()
+                            .text_color(if live { p.success } else { p.text_subtle })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Err(e) = open_browser(&url) {
+                                    this.notify_err(e, Some(window), cx);
+                                }
+                            }))
+                            .child(format!(":{port}"))
+                    }))
+                    .when(status_hint.is_none() && !snippet.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text_subtle)
+                                .truncate()
+                                .child(snippet),
+                        )
+                    })
+                    .when_some(status_hint, |row, (txt, col)| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(col)
+                                .truncate()
+                                .child(txt),
+                        )
+                    }),
             )
-            // 右侧启停与编辑快捷按钮
+            // 右侧启停快捷按钮（运行中常驻，空闲时仅悬停显现）
             .child(
                 h_flex()
                     .gap(px(2.))
                     .items_center()
                     .flex_shrink_0()
+                    .when(!is_running, |act| {
+                        act.opacity(0.0).group_hover(row_group, |s| s.opacity(1.0))
+                    })
                     .child(
                         Button::new(SharedString::from(format!("cmd-run-{key}")))
                             .ghost()

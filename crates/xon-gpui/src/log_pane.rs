@@ -24,7 +24,7 @@ use xon_core::{
 
 use crate::{
     state::{
-        AggLevel, AggScope, AggSort, LOG_ROW_HEIGHT, LogEntry, StreamFilter, XonApp,
+        AggLevel, AggScope, AggSort, LogEntry, StreamFilter, XonApp,
         open_save_target,
     },
     theme::{XonPalette, format_duration},
@@ -55,7 +55,7 @@ impl XonApp {
             // 顶部多标签栏 + 聚合日志 / 端口排查 工具按钮
             .child(
                 h_flex()
-                    .h(px(35.))
+                    .h(px(34.))
                     .w_full()
                     .bg(p.bg_header)
                     .border_b_1()
@@ -85,9 +85,8 @@ impl XonApp {
                         }
                     })
                     .child(
-                        div().flex_1().min_w_0().pl_2().pr_1().child(
+                        div().flex_1().min_w_0().pl_1p5().pr_1().child(
                             TabBar::new("log-tabs")
-                                .underline()
                                 .xsmall()
                                 .when_some(selected_idx, |bar, ix| bar.selected_index(ix))
                                 .on_click(move |ix, _, cx| {
@@ -193,7 +192,6 @@ impl XonApp {
                                                     SharedString::from(format!("tab-dot-{tab_key}")),
                                                     Animation::new(Duration::from_millis(1600))
                                                         .repeat()
-                                                        .with_max_fps(30.0)
                                                         .with_easing(pulsating_between(0.35, 1.0)),
                                                     |el, alpha| el.opacity(alpha),
                                                 )
@@ -231,7 +229,7 @@ impl XonApp {
                             .child(
                                 Button::new("btn-agg-mode")
                                     .xsmall()
-                                    .when(self.aggregate_mode, |b| b.primary())
+                                    .when(self.aggregate_mode, |b| b.secondary())
                                     .when(!self.aggregate_mode, |b| b.ghost())
                                     .icon(Icon::new(IconName::Layers))
                                     .label("聚合日志")
@@ -246,7 +244,7 @@ impl XonApp {
                             .child(
                                 Button::new("btn-port-modal")
                                     .xsmall()
-                                    .when(self.port_modal.is_some(), |b| b.primary())
+                                    .when(self.port_modal.is_some(), |b| b.secondary())
                                     .when(self.port_modal.is_none(), |b| b.ghost())
                                     .icon(Icon::new(IconName::Network))
                                     .label("端口排查")
@@ -274,6 +272,8 @@ impl XonApp {
         let p = self.palette;
         let mono_font = cx.theme().mono_font_family.clone();
         let mono_size = cx.theme().mono_font_size;
+        let mono_px: f32 = mono_size.into();
+        let row_h = (mono_px * 1.65).ceil().max(20.0);
         let count = self.agg_rows.len();
 
         v_flex()
@@ -281,7 +281,7 @@ impl XonApp {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(px(36.))
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -296,14 +296,12 @@ impl XonApp {
                             .child(
                                 h_flex()
                                     .w(px(250.))
-                                    .h(px(26.))
+                                    .h(px(24.))
                                     .px_2()
                                     .gap_1p5()
                                     .items_center()
-                                    .rounded(px(7.))
+                                    .rounded(px(6.))
                                     .bg(p.bg_surface)
-                                    .border_1()
-                                    .border_color(p.border)
                                     .child(Icon::new(IconName::Search).xsmall().text_color(p.text_muted))
                                     .child(
                                         div()
@@ -390,7 +388,7 @@ impl XonApp {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .font_family(mono_font)
+                    .font_family(mono_font.clone())
                     .text_size(mono_size)
                     .child(if count == 0 {
                         v_flex()
@@ -405,7 +403,7 @@ impl XonApp {
                         uniform_list(
                             "agg-log-lines",
                             count,
-                            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                                 let p = this.palette;
                                 let mut out = Vec::with_capacity(range.len());
                                 for ix in range {
@@ -432,7 +430,7 @@ impl XonApp {
                                     out.push(
                                         h_flex()
                                             .id(SharedString::from(format!("agg-{ix}-{}", row.id)))
-                                            .h(px(LOG_ROW_HEIGHT))
+                                            .h(px(row_h))
                                             .px_3()
                                             .gap_2()
                                             .items_center()
@@ -466,7 +464,7 @@ impl XonApp {
             )
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(24.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -493,9 +491,7 @@ impl XonApp {
             .id(SharedString::from(format!("agg-btn-{id}")))
             .px_2()
             .py(px(3.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.border)
+            .rounded(px(5.))
             .bg(p.bg_surface)
             .text_xs()
             .text_color(p.text)
@@ -519,7 +515,10 @@ impl XonApp {
             .and_then(|k| k.split_once("::"))
             .and_then(|(pid, cid)| locate_command(&self.config, pid, cid));
 
-        let proj_cmd_label = sel_pair.map(|(proj, cmd)| format!("{} / {}", proj.name, cmd.name));
+        let proj_cmd_parts = sel_pair.map(|(proj, cmd)| (proj.name.clone(), cmd.name.clone()));
+        let full_cmd_text = sel_pair
+            .map(|(_, cmd)| cmd.cmd.clone())
+            .unwrap_or_default();
         let cwd = sel_pair.map(|(proj, cmd)| effective_cwd(proj, cmd)).unwrap_or_default();
         let save_dir = sel_pair.map(|(proj, cmd)| effective_save_dir(proj, cmd)).unwrap_or_default();
 
@@ -532,6 +531,8 @@ impl XonApp {
 
         let mono_font = cx.theme().mono_font_family.clone();
         let mono_size = cx.theme().mono_font_size;
+        let mono_px: f32 = mono_size.into();
+        let row_h = (mono_px * 1.65).ceil().max(20.0);
 
         v_flex()
             .flex_1()
@@ -539,7 +540,7 @@ impl XonApp {
             // 1. 控制工具栏
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(px(36.))
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -550,22 +551,30 @@ impl XonApp {
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
-                            .when_some(proj_cmd_label, |row, label| {
+                            .when_some(proj_cmd_parts.clone(), |row, (pname, cname)| {
                                 row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .truncate()
+                                        .child(pname),
+                                )
+                                .child(div().text_xs().text_color(p.text_subtle).child(">"))
+                                .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(label),
+                                        .child(cname),
                                 )
                             })
                             .when(!cwd.is_empty(), |row| {
                                 row.child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.text_muted)
+                                        .text_color(p.text_subtle)
                                         .truncate()
                                         .child(cwd.clone()),
                                 )
@@ -578,15 +587,13 @@ impl XonApp {
                             .flex_shrink_0()
                             .child(
                                 h_flex()
-                                    .w(px(164.))
-                                    .h(px(26.))
+                                    .w(px(160.))
+                                    .h(px(24.))
                                     .px_2()
                                     .gap_1p5()
                                     .items_center()
-                                    .rounded(px(7.))
+                                    .rounded(px(6.))
                                     .bg(p.bg_surface)
-                                    .border_1()
-                                    .border_color(p.border)
                                     .child(Icon::new(IconName::Search).xsmall().text_color(p.text_muted))
                                     .child(
                                         div()
@@ -627,7 +634,7 @@ impl XonApp {
                             .child(self.render_stream_pills(cx))
                             .child(
                                 Button::new("btn-run-restart")
-                                    .small()
+                                    .xsmall()
                                     .primary()
                                     .disabled(sel_key.is_none())
                                     .icon(Icon::new(if is_running {
@@ -649,7 +656,7 @@ impl XonApp {
                                 let key = sel_key.clone().unwrap_or_default();
                                 bar.child(
                                     Button::new("btn-stop")
-                                        .small()
+                                        .xsmall()
                                         .danger()
                                         .icon(Icon::new(IconName::Square))
                                         .label("停止")
@@ -742,7 +749,7 @@ impl XonApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .font_family(mono_font)
+                    .font_family(mono_font.clone())
                     .text_size(mono_size)
                     .context_menu({
                         let view = cx.entity();
@@ -797,22 +804,76 @@ impl XonApp {
                             .items_center()
                             .justify_center()
                             .gap_2()
-                            .child(Icon::new(IconName::Terminal).large().text_color(p.text_muted))
-                            .child(div().text_sm().text_color(p.text_muted).child("在左侧选择一个命令查看输出"))
+                            .child(Icon::new(IconName::Terminal).large().text_color(p.text_subtle))
+                            .child(div().text_xs().text_color(p.text_muted).child("在左侧选择一个命令查看输出"))
                             .into_any_element()
                     } else if filtered_len == 0 {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Terminal).small().text_color(p.text_muted))
-                            .child(div().text_xs().text_color(p.text_muted).child(if total_lines == 0 {
-                                "暂无输出 — 启动后 stdout / stderr 将逐行流式展示到这里"
-                            } else {
-                                "没有匹配的日志行"
-                            }))
-                            .into_any_element()
+                        if total_lines == 0 {
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .px_6()
+                                .child(
+                                    v_flex()
+                                        .w(px(460.))
+                                        .max_w_full()
+                                        .p_4()
+                                        .gap_2p5()
+                                        .rounded(px(10.))
+                                        .bg(p.bg_surface)
+                                        .when_some(proj_cmd_parts, |col, (pname, cname)| {
+                                            col.child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(Icon::new(IconName::Terminal).xsmall().text_color(p.accent))
+                                                    .child(div().text_xs().text_color(p.text_muted).child(pname))
+                                                    .child(div().text_xs().text_color(p.text_subtle).child("/"))
+                                                    .child(div().text_xs().text_color(p.text).child(cname)),
+                                            )
+                                        })
+                                        .when(!full_cmd_text.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .rounded(px(6.))
+                                                    .bg(p.bg_sidebar)
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(mono_size)
+                                                    .text_color(p.text)
+                                                    .child(full_cmd_text),
+                                            )
+                                        })
+                                        .when(!cwd.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_subtle)
+                                                    .truncate()
+                                                    .child(format!("目录  {cwd}")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("暂无输出 — 启动后 stdout / stderr 将逐行流式展示到这里"),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(Icon::new(IconName::Search).small().text_color(p.text_subtle))
+                                .child(div().text_xs().text_color(p.text_muted).child("没有匹配的日志行"))
+                                .into_any_element()
+                        }
                     } else {
                         div()
                             .size_full()
@@ -840,7 +901,7 @@ impl XonApp {
                                                 continue;
                                             };
                                             let is_match_focus = has_q && filtered_ix == active_ix;
-                                            rows.push(render_log_row(entry, p, is_match_focus, view.clone()));
+                                            rows.push(render_log_row(entry, p, row_h, mono_size, is_match_focus, view.clone()));
                                         }
                                         rows
                                     }),
@@ -873,8 +934,6 @@ impl XonApp {
                                 .items_center()
                                 .rounded(px(6.))
                                 .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.border)
                                 .child(
                                     div()
                                         .flex_1()
@@ -903,7 +962,7 @@ impl XonApp {
         h_flex()
             .gap(px(2.))
             .p(px(2.))
-            .rounded(px(6.))
+            .rounded(px(5.))
             .bg(p.bg_surface)
             .children(
                 [
@@ -917,11 +976,11 @@ impl XonApp {
                     div()
                         .id(SharedString::from(format!("sf-{label}")))
                         .px_2()
-                        .py(px(2.))
+                        .py(px(1.))
                         .rounded(px(4.))
                         .text_xs()
                         .cursor_pointer()
-                        .bg(if active { p.bg_canvas } else { rgba(0x00000000).into() })
+                        .bg(if active { p.bg_selected } else { rgba(0x00000000).into() })
                         .text_color(if active { p.text } else { p.text_muted })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stream_filter = mode;
@@ -951,7 +1010,7 @@ impl XonApp {
         let exit = sel_key.and_then(|k| self.last_exit_by_key.get(k));
 
         h_flex()
-            .h(px(26.))
+            .h(px(24.))
             .px_3()
             .items_center()
             .justify_between()
@@ -968,12 +1027,12 @@ impl XonApp {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().size(px(7.)).rounded_full().bg(if active_run.is_some() {
+                            .child(div().size(px(6.)).rounded_full().bg(if active_run.is_some() {
                                 p.success
                             } else if exit.is_some_and(|e| e.code.is_some_and(|c| c != 0)) {
                                 p.error
                             } else {
-                                p.border_strong
+                                p.text_subtle
                             }))
                             .child(if let Some(run) = &active_run {
                                 format!(
@@ -1033,13 +1092,15 @@ impl XonApp {
 fn render_log_row(
     entry: &LogEntry,
     p: XonPalette,
+    row_h: f32,
+    mono_size: gpui_kit::Pixels,
     is_match_focus: bool,
     view: gpui_kit::Entity<XonApp>,
 ) -> impl IntoElement {
     if entry.is_sys {
         let accent = if entry.sys_ok { p.success } else { p.error };
         return h_flex()
-            .h(px(LOG_ROW_HEIGHT))
+            .h(px(row_h))
             .px_3()
             .gap_2()
             .items_center()
@@ -1049,8 +1110,8 @@ fn render_log_row(
                     .gap_1p5()
                     .items_center()
                     .child(div().size(px(6.)).rounded_full().bg(accent))
-                    .child(div().text_xs().text_color(p.text_muted).child(entry.ts_str.clone()))
-                    .child(div().text_xs().text_color(accent).child(entry.parsed.plain.clone())),
+                    .child(div().text_size(mono_size).text_color(p.text_muted).child(entry.ts_str.clone()))
+                    .child(div().text_size(mono_size).text_color(accent).child(entry.parsed.plain.clone())),
             )
             .child(div().flex_1().h(px(1.)).bg(p.border))
             .into_any_element();
@@ -1074,7 +1135,7 @@ fn render_log_row(
     let plain_for_copy = entry.parsed.plain.clone();
     let row = h_flex()
         .id(SharedString::from(format!("row-copy-{}", entry.id)))
-        .h(px(LOG_ROW_HEIGHT))
+        .h(px(row_h))
         .px_3()
         .gap_2p5()
         .items_center()

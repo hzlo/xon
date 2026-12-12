@@ -31,12 +31,15 @@ use xon_core::{
     net_ports::PortOccupant,
     pipeline::{build_pipeline_start_request, format_pipeline_summary},
     process::{ProcessManager, open_browser, open_dir_in_explorer},
+    updater::{
+        ReleaseInfo, check_latest_release, download_and_prepare_update, fetch_latest_release,
+        is_newer_version, launch_prepared_update,
+    },
 };
 
 use crate::theme::{XonPalette, apply_xon_theme, available_font_families, format_hms};
 
 pub const MAX_LOG_LINES: usize = 5000;
-pub const LOG_ROW_HEIGHT: f32 = 22.0;
 
 #[derive(Clone)]
 pub struct LogEntry {
@@ -178,6 +181,8 @@ pub struct ScenarioModalState {
 }
 
 pub struct SettingsModalState {
+    pub active_section: &'static str, // "appearance" | "general" | "mcp"
+    pub search_input: Entity<InputState>,
     pub dark_mode: bool,
     pub accent_input: Entity<InputState>,
     pub ui_font_input: Entity<InputState>,
@@ -217,6 +222,27 @@ pub struct ConfirmModalState {
     pub danger: bool,
     pub confirm_label: String,
     pub action: ConfirmAction,
+}
+
+#[derive(Clone, Copy)]
+pub struct ModalResizeDrag {
+    pub modal_id: &'static str,
+    pub start_mouse: gpui_kit::Point<gpui_kit::Pixels>,
+    pub start_size: (f32, f32),
+    pub resize_x: bool,
+    pub resize_y: bool,
+}
+
+pub struct UpdateModalState {
+    pub checking: bool,
+    pub installing: bool,
+    pub progress_pct: u32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub release: Option<ReleaseInfo>,
+    pub has_update: bool,
+    pub status_text: String,
+    pub error_msg: Option<String>,
 }
 
 pub struct XonApp {
@@ -277,6 +303,11 @@ pub struct XonApp {
     pub(crate) grants_modal: Option<GrantsModalState>,
     pub(crate) port_modal: Option<PortModalState>,
     pub(crate) confirm_modal: Option<ConfirmModalState>,
+    pub(crate) update_modal: Option<UpdateModalState>,
+    pub(crate) available_update: Option<ReleaseInfo>,
+
+    pub(crate) modal_sizes: HashMap<&'static str, (f32, f32)>,
+    pub(crate) modal_resize_drag: Option<ModalResizeDrag>,
 
     pub(crate) next_log_id: u64,
     pub(crate) status_toast: Option<String>,
@@ -401,6 +432,22 @@ impl XonApp {
         })
         .detach();
 
+        // 启动后延迟 3 秒静默检查一次 GitHub 新版本
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_latest_release(env!("CARGO_PKG_VERSION")) })
+                .await;
+            if let Ok(Some(info)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.available_update = Some(info);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         let mut app = Self {
             config,
             load_error,
@@ -451,6 +498,10 @@ impl XonApp {
             grants_modal: None,
             port_modal: None,
             confirm_modal: None,
+            update_modal: None,
+            available_update: None,
+            modal_sizes: HashMap::new(),
+            modal_resize_drag: None,
             next_log_id: 1,
             status_toast: None,
             _subscriptions: vec![s1, s2, s3, s4],
@@ -1743,8 +1794,10 @@ impl XonApp {
         let s = &self.config.settings;
         let fonts = available_font_families(cx);
         self.settings_modal = Some(SettingsModalState {
+            active_section: "appearance",
+            search_input: cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置")),
             dark_mode: self.dark_mode,
-            accent_input: cx.new(|cx| InputState::new(window, cx).default_value(s.accent.clone()).placeholder("#88C0D0")),
+            accent_input: cx.new(|cx| InputState::new(window, cx).default_value(s.accent.clone()).placeholder("#3B9AF6")),
             ui_font_input: cx.new(|cx| InputState::new(window, cx).default_value(s.ui_font.clone()).placeholder("IBM Plex Sans")),
             log_font_input: cx.new(|cx| InputState::new(window, cx).default_value(s.log_font.clone()).placeholder("JetBrains Mono")),
             ui_size: s.ui_font_size,
@@ -1867,6 +1920,174 @@ impl XonApp {
             self.inspect_port_modal(p, cx);
         }
         cx.notify();
+    }
+
+    pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(rel) = self.available_update.clone() {
+            self.update_modal = Some(UpdateModalState {
+                checking: false,
+                installing: false,
+                progress_pct: 0,
+                downloaded_bytes: 0,
+                total_bytes: rel.exe_size.max(rel.zip_size),
+                release: Some(rel),
+                has_update: true,
+                status_text: String::new(),
+                error_msg: None,
+            });
+            cx.notify();
+            return;
+        }
+        self.update_modal = Some(UpdateModalState {
+            checking: true,
+            installing: false,
+            progress_pct: 0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            release: None,
+            has_update: false,
+            status_text: "正在连接 GitHub 检查最新版本…".into(),
+            error_msg: None,
+        });
+        cx.notify();
+        self.check_updates_manual(cx);
+    }
+
+    pub fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if let Some(um) = &mut self.update_modal {
+            um.checking = true;
+            um.error_msg = None;
+            um.status_text = "正在连接 GitHub 检查最新版本…".into();
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_latest_release() })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(rel) => {
+                    let newer = is_newer_version(&rel.version, env!("CARGO_PKG_VERSION"));
+                    if newer {
+                        app.available_update = Some(rel.clone());
+                    } else {
+                        app.available_update = None;
+                    }
+                    if let Some(um) = &mut app.update_modal {
+                        um.checking = false;
+                        um.has_update = newer;
+                        um.status_text = if newer {
+                            format!("发现新版本 v{}", rel.version)
+                        } else {
+                            format!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"))
+                        };
+                        um.release = Some(rel);
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Some(um) = &mut app.update_modal {
+                        um.checking = false;
+                        um.status_text.clear();
+                        um.error_msg = Some(e);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.update_modal.as_ref().and_then(|u| u.release.clone()) else {
+            return;
+        };
+        if let Some(um) = &mut self.update_modal {
+            um.installing = true;
+            um.progress_pct = 0;
+            um.downloaded_bytes = 0;
+            um.error_msg = None;
+            um.status_text = "正在下载更新包…".into();
+        }
+        cx.notify();
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(u64, u64)>();
+        let rel_bg = rel.clone();
+
+        cx.spawn(async move |this, cx| {
+            let task = cx
+                .background_executor()
+                .spawn(async move {
+                    download_and_prepare_update(&rel_bg, move |dl, total| {
+                        let _ = tx.send((dl, total));
+                    })
+                });
+
+            let mut task_fut = std::pin::pin!(task);
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_prog = rx.recv() => {
+                        if let Some((dl, total)) = maybe_prog {
+                            let pct = if total > 0 {
+                                ((dl.saturating_mul(100)) / total).min(100) as u32
+                            } else {
+                                0
+                            };
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(um) = &mut app.update_modal {
+                                    um.downloaded_bytes = dl;
+                                    um.total_bytes = total;
+                                    um.progress_pct = pct;
+                                    um.status_text = if total > 0 {
+                                        format!("正在下载更新: {pct}%")
+                                    } else {
+                                        format!("已下载 {:.1} MB…", dl as f64 / (1024.0 * 1024.0))
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                    res = &mut task_fut => {
+                        let _ = this.update(cx, |app, cx| match res {
+                            Ok(prepared) => {
+                                if let Some(um) = &mut app.update_modal {
+                                    um.progress_pct = 100;
+                                    um.status_text = "下载完成，正在替换并重启…".into();
+                                }
+                                cx.notify();
+                                match launch_prepared_update(&prepared) {
+                                    Ok(()) => {
+                                        app.shutdown();
+                                        crate::tray::remove_tray();
+                                        cx.quit();
+                                    }
+                                    Err(e) => {
+                                        if let Some(um) = &mut app.update_modal {
+                                            um.installing = false;
+                                            um.error_msg = Some(e);
+                                        }
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(um) = &mut app.update_modal {
+                                    um.installing = false;
+                                    um.status_text.clear();
+                                    um.error_msg = Some(e);
+                                }
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn inspect_port_modal(&mut self, port: u16, cx: &mut Context<Self>) {

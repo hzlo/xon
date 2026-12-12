@@ -33,7 +33,7 @@ mod win_impl {
         },
     };
 
-    const TRAY_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+    const TRAY_PNG: &[u8] = include_bytes!("../assets/32x32.png");
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const CMD_SHOW: usize = 1001;
     const CMD_STOP_ALL: usize = 1002;

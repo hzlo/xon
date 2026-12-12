@@ -52,7 +52,7 @@ impl XonApp {
             // 顶部头栏
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(px(34.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -66,14 +66,16 @@ impl XonApp {
                             .child(div().text_xs().text_color(p.text).child("运行方案"))
                             .when(running_scen_count > 0, |row| {
                                 row.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(p.success_soft)
-                                        .text_xs()
-                                        .text_color(p.success)
-                                        .child(format!("{running_scen_count}")),
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(div().size(px(5.)).rounded_full().bg(p.success))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.success)
+                                                .child(format!("{running_scen_count}")),
+                                        ),
                                 )
                             }),
                     )
@@ -161,8 +163,9 @@ impl XonApp {
                             .into_any_element()
                     } else {
                         v_flex()
-                            .p_2()
-                            .gap_1p5()
+                            .px_1p5()
+                            .py_1()
+                            .gap(px(2.))
                             .children(scenarios.iter().enumerate().map(|(idx, s)| {
                                 self.render_scenario_card(idx, s.clone(), scenarios.len(), view.clone(), window, cx)
                             }))
@@ -206,24 +209,23 @@ impl XonApp {
 
         let scen_menu = scenario.clone();
         let v_menu = view.clone();
+        let scen_group = SharedString::from(format!("scen-grp-{sid}"));
 
         v_flex()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if active || running > 0 { p.accent } else { p.border })
-            .bg(p.bg_canvas)
-            .overflow_hidden()
+            .w_full()
             .child(
                 h_flex()
                     .id(SharedString::from(format!("scen-card-{sid}")))
-                    .h(px(34.))
-                    .px_2()
-                    .gap_1p5()
+                    .group(scen_group.clone())
+                    .h(px(26.))
+                    .px_1p5()
+                    .gap_1()
                     .items_center()
                     .justify_between()
-                    .bg(p.bg_header)
+                    .rounded(px(5.))
+                    .when(active || running > 0, |el| el.bg(p.bg_selected))
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.bg_hover))
+                    .hover(|s| if active || running > 0 { s } else { s.bg(p.bg_hover) })
                     .on_click({
                         let sid = sid.clone();
                         cx.listener(move |this, _, _, cx| {
@@ -327,25 +329,24 @@ impl XonApp {
                             .child(
                                 Icon::new(IconName::ChevronRight)
                                     .xsmall()
-                                    .text_color(p.text_muted)
+                                    .text_color(p.text_subtle)
                                     .rotate(percentage(expand_progress * 0.25)),
                             )
                             .child({
                                 let dot = div()
-                                    .size(px(7.))
+                                    .size(px(5.))
                                     .rounded_full()
                                     .flex_shrink_0()
                                     .bg(if active || running > 0 {
                                         p.success
                                     } else {
-                                        p.border_strong
+                                        p.text_subtle
                                     });
                                 if running > 0 {
                                     dot.with_animation(
                                         SharedString::from(format!("scen-dot-{sid}")),
                                         Animation::new(Duration::from_millis(1600))
                                             .repeat()
-                                            .with_max_fps(30.0)
                                             .with_easing(pulsating_between(0.35, 1.0)),
                                         |el, alpha| el.opacity(alpha),
                                     )
@@ -356,7 +357,7 @@ impl XonApp {
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(p.text)
                                     .truncate()
                                     .child(scenario.name.clone()),
@@ -364,7 +365,7 @@ impl XonApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(if running > 0 { p.success } else { p.text_muted })
+                                    .text_color(if running > 0 { p.success } else { p.text_subtle })
                                     .child(format!("{running}/{total}")),
                             ),
                     )
@@ -372,6 +373,9 @@ impl XonApp {
                         h_flex()
                             .gap(px(2.))
                             .items_center()
+                            .when(!active && running == 0, |act| {
+                                act.opacity(0.0).group_hover(scen_group, |s| s.opacity(1.0))
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("scen-run-{sid}")))
                                     .xsmall()
@@ -415,16 +419,18 @@ impl XonApp {
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .p_1()
-                        .gap(px(2.))
+                        .pt(px(1.))
+                        .pb(px(2.))
+                        .gap(px(1.))
                         .opacity(expand_progress)
                         .when(scenario.items.is_empty(), |col| {
                             col.child(
                                 div()
-                                    .px_3()
-                                    .py_2()
+                                    .pl(px(22.))
+                                    .pr_2()
+                                    .py_1()
                                     .text_xs()
-                                    .text_color(p.text_muted)
+                                    .text_color(p.text_subtle)
                                     .child("该方案尚未添加任何命令"),
                             )
                         })
@@ -441,14 +447,17 @@ impl XonApp {
                             let pid2 = pid.clone();
                             let cid2 = cid.clone();
                             let key2 = key.clone();
+                            let item_group = SharedString::from(format!("scen-it-grp-{sid}-{ii}"));
 
                             h_flex()
                                 .id(SharedString::from(format!("scen-{sid}-it-{ii}")))
+                                .group(item_group.clone())
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .h(px(26.))
-                                .px_2()
+                                .h(px(24.))
+                                .pl(px(22.))
+                                .pr_1p5()
                                 .gap_1p5()
                                 .items_center()
                                 .justify_between()
@@ -467,12 +476,12 @@ impl XonApp {
                                         .min_w_0()
                                         .gap_1p5()
                                         .items_center()
-                                        .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(if is_running {
+                                        .child(div().size(px(5.)).rounded_full().flex_shrink_0().bg(if is_running {
                                             p.success
                                         } else {
-                                            p.border_strong
+                                            p.text_subtle
                                         }))
-                                        .child(div().text_xs().text_color(p.text).truncate().child(label)),
+                                        .child(div().text_sm().text_color(p.text).truncate().child(label)),
                                 )
                                 .child(
                                     h_flex()
@@ -482,32 +491,35 @@ impl XonApp {
                                         .when(it.delay_seconds > 0, |row| {
                                             row.child(
                                                 div()
-                                                    .px_1()
-                                                    .rounded(px(4.))
-                                                    .bg(p.bg_surface)
                                                     .text_xs()
-                                                    .text_color(p.text_muted)
+                                                    .text_color(p.text_subtle)
                                                     .child(format!("+{}s", it.delay_seconds)),
                                             )
                                         })
                                         .when(has_loc, |row| {
                                             row.child(
-                                                Button::new(SharedString::from(format!("scen-it-act-{sid}-{ii}")))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(if is_running {
-                                                        IconName::Square
-                                                    } else {
-                                                        IconName::Play
-                                                    }))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        if is_running {
-                                                            this.stop_command(&key2, cx);
-                                                        } else {
-                                                            this.start_command(&pid2, &cid2, cx);
-                                                        }
-                                                    })),
+                                                div()
+                                                    .when(!is_running, |el| {
+                                                        el.opacity(0.0).group_hover(item_group, |s| s.opacity(1.0))
+                                                    })
+                                                    .child(
+                                                        Button::new(SharedString::from(format!("scen-it-act-{sid}-{ii}")))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(if is_running {
+                                                                IconName::Square
+                                                            } else {
+                                                                IconName::Play
+                                                            }))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if is_running {
+                                                                    this.stop_command(&key2, cx);
+                                                                } else {
+                                                                    this.start_command(&pid2, &cid2, cx);
+                                                                }
+                                                            })),
+                                                    ),
                                             )
                                         }),
                                 )

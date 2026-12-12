@@ -1,7 +1,7 @@
 fn main() {
     #[cfg(windows)]
     {
-        let icon_path = "../../src-tauri/icons/icon.ico";
+        let icon_path = "assets/icon.ico";
         println!("cargo:rerun-if-changed={icon_path}");
         if std::path::Path::new(icon_path).exists() {
             let mut res = tauri_winres::WindowsResource::new();

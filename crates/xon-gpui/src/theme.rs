@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use gpui_kit::{
-    component::{Theme, ThemeMode},
+    component::{ActiveTheme as _, Theme, ThemeMode},
     App, Hsla, SharedString, TextRenderingMode, font, px, rgb, rgba,
 };
 
@@ -13,12 +13,14 @@ pub struct XonPalette {
     pub bg_header: Hsla,
     pub bg_surface: Hsla,
     pub bg_elevated: Hsla,
+    pub bg_group: Hsla,
     pub bg_hover: Hsla,
     pub bg_selected: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
     pub text: Hsla,
     pub text_muted: Hsla,
+    pub text_subtle: Hsla,
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub on_accent: Hsla,
@@ -33,60 +35,67 @@ pub struct XonPalette {
 
 impl XonPalette {
     pub fn dark(accent_hex: &str) -> Self {
-        let accent = parse_hex(accent_hex).unwrap_or_else(|| rgb(0x88C0D0).into());
-        let accent_soft = with_alpha(accent, 0.16);
+        // 兼容历史默认色 #88C0D0：自动映射为更温润的 macOS 天蓝 #3B9AF6
+        let accent = parse_hex(accent_hex)
+            .filter(|_| !accent_hex.eq_ignore_ascii_case("#88C0D0"))
+            .unwrap_or_else(|| rgb(0x3B9AF6).into());
+        let accent_soft = with_alpha(accent, 0.18);
         Self {
-            bg_canvas: rgb(0x1E222A).into(),
-            bg_sidebar: rgb(0x191C23).into(),
-            bg_header: rgb(0x1C2028).into(),
-            bg_surface: rgba(0xFFFFFF0B).into(),
-            bg_elevated: rgb(0x252A34).into(),
-            bg_hover: rgba(0xFFFFFF0E).into(),
-            bg_selected: accent_soft,
+            bg_canvas: rgb(0x27292F).into(),
+            bg_sidebar: rgb(0x202227).into(),
+            bg_header: rgb(0x202227).into(),
+            bg_surface: rgba(0xFFFFFF0D).into(),
+            bg_elevated: rgb(0x2C2F36).into(),
+            bg_group: rgb(0x343841).into(),
+            bg_hover: rgba(0xFFFFFF0D).into(),
+            bg_selected: rgba(0xFFFFFF16).into(),
             border: rgba(0xFFFFFF12).into(),
-            border_strong: rgba(0xFFFFFF20).into(),
-            text: rgb(0xDCE2EC).into(),
-            text_muted: rgb(0x8892A4).into(),
+            border_strong: rgba(0xFFFFFF22).into(),
+            text: rgb(0xE6E8EE).into(),
+            text_muted: rgb(0x949AA6).into(),
+            text_subtle: rgb(0x686E7A).into(),
             accent,
             accent_soft,
-            on_accent: rgb(0x141820).into(),
-            success: rgb(0x8FD19E).into(),
-            success_soft: rgba(0x8FD19E1F).into(),
-            warning: rgb(0xEBCB8B).into(),
-            warning_soft: rgba(0xEBCB8B1C).into(),
-            error: rgb(0xE08B94).into(),
-            error_soft: rgba(0xE08B9422).into(),
-            scrim: rgba(0x0D10169C).into(),
+            on_accent: rgb(0xFFFFFF).into(),
+            success: rgb(0x63C784).into(),
+            success_soft: rgba(0x63C78420).into(),
+            warning: rgb(0xE5C07B).into(),
+            warning_soft: rgba(0xE5C07B1E).into(),
+            error: rgb(0xE06C75).into(),
+            error_soft: rgba(0xE06C7522).into(),
+            scrim: rgba(0x0B0D1258).into(),
         }
     }
 
     pub fn light(accent_hex: &str) -> Self {
         let accent = parse_hex(accent_hex)
             .filter(|_| !accent_hex.eq_ignore_ascii_case("#88C0D0"))
-            .unwrap_or_else(|| rgb(0x2563EB).into());
-        let accent_soft = with_alpha(accent, 0.12);
+            .unwrap_or_else(|| rgb(0x0A84FF).into());
+        let accent_soft = with_alpha(accent, 0.13);
         Self {
             bg_canvas: rgb(0xFFFFFF).into(),
             bg_sidebar: rgb(0xF5F6F8).into(),
-            bg_header: rgb(0xF7F8FA).into(),
-            bg_surface: rgb(0xEBEEF3).into(),
+            bg_header: rgb(0xF5F6F8).into(),
+            bg_surface: rgba(0x00000008).into(),
             bg_elevated: rgb(0xFFFFFF).into(),
-            bg_hover: rgba(0x0F172A0B).into(),
-            bg_selected: accent_soft,
-            border: rgb(0xE4E7EC).into(),
-            border_strong: rgb(0xCBD2DC).into(),
-            text: rgb(0x181C23).into(),
-            text_muted: rgb(0x646E7D).into(),
+            bg_group: rgb(0xF2F3F7).into(),
+            bg_hover: rgba(0x0000000A).into(),
+            bg_selected: rgba(0x00000010).into(),
+            border: rgba(0x00000012).into(),
+            border_strong: rgba(0x00000022).into(),
+            text: rgb(0x1D2026).into(),
+            text_muted: rgb(0x6B7280).into(),
+            text_subtle: rgb(0x9CA3AF).into(),
             accent,
             accent_soft,
             on_accent: rgb(0xFFFFFF).into(),
-            success: rgb(0x16803C).into(),
-            success_soft: rgba(0x16803C18).into(),
-            warning: rgb(0xB45309).into(),
-            warning_soft: rgba(0xB4530916).into(),
-            error: rgb(0xC81E2B).into(),
-            error_soft: rgba(0xC81E2B14).into(),
-            scrim: rgba(0x0F172A4D).into(),
+            success: rgb(0x16A34A).into(),
+            success_soft: rgba(0x16A34A18).into(),
+            warning: rgb(0xD97706).into(),
+            warning_soft: rgba(0xD9770616).into(),
+            error: rgb(0xDC2626).into(),
+            error_soft: rgba(0xDC262614).into(),
+            scrim: rgba(0x0F172A40).into(),
         }
     }
 }
@@ -100,15 +109,10 @@ pub fn apply_xon_theme(
     log_size: u32,
     cx: &mut App,
 ) -> XonPalette {
-    Theme::change(
-        if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
-        None,
-        cx,
-    );
+    let target_mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+    if cx.theme().mode != target_mode {
+        Theme::change(target_mode, None, cx);
+    }
 
     let p = if dark {
         XonPalette::dark(accent_hex)
@@ -130,11 +134,13 @@ pub fn apply_xon_theme(
     cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
 
     Theme::update(cx, |theme| {
-        let rem_px = ((ui_size.clamp(11, 16) as f32) + 2.0).clamp(13.0, 16.0);
+        // PopupMenu / Button::small / 主标签使用 .text_sm() (0.875 * rem_size)，
+        // 按 0.875 反推保证右键菜单与常规文本不超过用户设定的界面字号(11..18)
+        let rem_px = (ui_size.clamp(11, 18) as f32) / 0.875;
         theme.font_size = px(rem_px);
         theme.mono_font_size = px(log_size.clamp(10, 18) as f32);
-        theme.radius = px(6.);
-        theme.radius_lg = px(10.);
+        theme.radius = px(5.);
+        theme.radius_lg = px(12.);
         theme.shadow = false;
 
         theme.font_family = resolved_ui_font;
@@ -218,7 +224,7 @@ pub fn apply_xon_theme(
         colors.button_danger = p.error;
         colors.button_danger_hover = err_hover;
         colors.button_danger_foreground = p.on_accent;
-        colors.switch = if dark { rgba(0xFFFFFF24).into() } else { rgb(0xCBD2DC).into() };
+        colors.switch = if dark { rgba(0xFFFFFF2E).into() } else { rgba(0x00000026).into() };
         colors.switch_thumb = rgb(0xFFFFFF).into();
         colors.link = p.accent;
     });
