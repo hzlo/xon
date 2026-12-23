@@ -190,6 +190,8 @@ pub struct SettingsModalState {
     pub ui_size: u32,
     pub log_size: u32,
     pub close_action: String,
+    pub launcher_enabled: bool,
+    pub launcher_hotkey_input: Entity<InputState>,
     pub system_fonts: Vec<String>,
     pub font_picker_target: Option<&'static str>, // "ui" | "log"
     pub error_msg: Option<String>,
@@ -311,11 +313,16 @@ pub struct XonApp {
 
     pub(crate) next_log_id: u64,
     pub(crate) status_toast: Option<String>,
+    pub(crate) tray_tx: mpsc::UnboundedSender<crate::tray::TrayAction>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 impl XonApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        tray_tx: mpsc::UnboundedSender<crate::tray::TrayAction>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (config, load_error) = match load_config() {
             Ok(c) => (c, None),
             Err(e) => (AppConfig::default(), Some(e)),
@@ -504,6 +511,7 @@ impl XonApp {
             modal_resize_drag: None,
             next_log_id: 1,
             status_toast: None,
+            tray_tx,
             _subscriptions: vec![s1, s2, s3, s4],
         };
         app.select_first_command(cx);
@@ -1790,6 +1798,10 @@ impl XonApp {
         cx.notify();
     }
 
+    pub fn toggle_launcher(&self) {
+        let _ = self.tray_tx.send(crate::tray::TrayAction::ToggleLauncher);
+    }
+
     pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = &self.config.settings;
         let fonts = available_font_families(cx);
@@ -1803,6 +1815,12 @@ impl XonApp {
             ui_size: s.ui_font_size,
             log_size: s.log_font_size,
             close_action: s.close_action.clone(),
+            launcher_enabled: s.launcher_enabled,
+            launcher_hotkey_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(s.launcher_hotkey.clone())
+                    .placeholder("Alt+Space")
+            }),
             system_fonts: fonts,
             font_picker_target: None,
             error_msg: None,
@@ -1823,6 +1841,19 @@ impl XonApp {
             cx.notify();
             return;
         }
+        let hotkey_raw = m.launcher_hotkey_input.read(cx).value().trim().to_string();
+        let hotkey = if hotkey_raw.is_empty() {
+            "Alt+Space".to_string()
+        } else {
+            hotkey_raw
+        };
+        if m.launcher_enabled && crate::hotkey::parse_hotkey(&hotkey).is_none() {
+            let mut m = m;
+            m.error_msg = Some("快捷键格式无效，示例：Alt+Space、Ctrl+Space、Alt+X、Ctrl+Shift+Space".into());
+            self.settings_modal = Some(m);
+            cx.notify();
+            return;
+        }
         self.config.settings.theme = if m.dark_mode { "dark" } else { "light" }.into();
         self.config.settings.accent = format!("#{}", hex.to_ascii_uppercase());
         self.config.settings.ui_font = m.ui_font_input.read(cx).value().trim().to_string();
@@ -1830,6 +1861,9 @@ impl XonApp {
         self.config.settings.ui_font_size = m.ui_size.clamp(11, 18);
         self.config.settings.log_font_size = m.log_size.clamp(10, 18);
         self.config.settings.close_action = m.close_action;
+        self.config.settings.launcher_enabled = m.launcher_enabled;
+        self.config.settings.launcher_hotkey = hotkey.clone();
+        crate::tray::update_launcher_hotkey(m.launcher_enabled, &hotkey);
         self.apply_settings_to_theme(cx);
         self.persist_config(cx);
         cx.notify();

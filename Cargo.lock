@@ -7767,9 +7767,12 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xon-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
+ "hex",
+ "hmac",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7779,10 +7782,14 @@ dependencies = [
 
 [[package]]
 name = "xon-gpui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui-kit",
+ "hex",
+ "percent-encoding",
  "serde_json",
+ "sha2 0.10.9",
  "tauri-winres",
  "tokio",
  "windows 0.62.2",
@@ -7791,7 +7798,7 @@ dependencies = [
 
 [[package]]
 name = "xon-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
