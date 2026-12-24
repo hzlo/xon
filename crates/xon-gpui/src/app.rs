@@ -214,19 +214,6 @@ impl XonApp {
                         },
                     )
                     .child(
-                        Button::new("tb-launcher")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Search))
-                            .tooltip(format!(
-                                "快捷启动器与工具箱 ({})",
-                                self.config.settings.launcher_hotkey
-                            ))
-                            .on_click(cx.listener(|this, _, _, _cx| {
-                                this.toggle_launcher();
-                            })),
-                    )
-                    .child(
                         Button::new("tb-settings")
                             .ghost()
                             .xsmall()

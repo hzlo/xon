@@ -107,6 +107,7 @@ pub fn apply_xon_theme(
     log_font: &str,
     ui_size: u32,
     log_size: u32,
+    text_rendering: &str,
     cx: &mut App,
 ) -> XonPalette {
     let target_mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
@@ -131,7 +132,12 @@ pub fn apply_xon_theme(
         cx,
     );
 
-    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+    let render_mode = if text_rendering.eq_ignore_ascii_case("subpixel") {
+        TextRenderingMode::Subpixel
+    } else {
+        TextRenderingMode::Grayscale
+    };
+    cx.set_text_rendering_mode(render_mode);
 
     Theme::update(cx, |theme| {
         // PopupMenu / Button::small / 主标签使用 .text_sm() (0.875 * rem_size)，

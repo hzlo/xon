@@ -731,12 +731,12 @@ impl XonApp {
 
         let row_theme = show_appearance && match_row("外观 主题 深色 浅色 theme dark light");
         let row_accent = show_appearance && match_row("强调色 颜色 主题色 accent color");
+        let row_text_aa = show_appearance && match_row("抗锯齿 灰度 亚像素 cleartype 字体渲染 rendering antialias");
         let row_ui_font = show_appearance && match_row("界面字体 字体 font ui");
         let row_ui_size = show_appearance && match_row("界面字号 字号 大小 size ui");
         let row_log_font = show_appearance && match_row("日志字体 终端 等宽 font log mono");
         let row_log_size = show_appearance && match_row("日志字号 字号 大小 size log");
         let row_close = show_general && match_row("关闭 窗口 托盘 最小化 退出 close tray");
-        let row_launcher = show_general && match_row("启动器 快捷键 唤醒 插件 launcher hotkey plugin");
         let row_about = show_general && match_row("版本 关于 xon about version");
         let row_mcp_toggle = show_mcp && match_row("mcp 管道 服务 启用 监听");
         let row_mcp_grants = show_mcp && match_row("mcp 授权 权限 命令 grants");
@@ -806,6 +806,46 @@ impl XonApp {
                                 }))
                         }))
                         .child(div().w(px(88.)).child(sleek_input(&m.accent_input, false, p))),
+                    p,
+                )
+                .into_any_element(),
+            );
+        }
+        if row_text_aa {
+            let is_subpixel = m.text_rendering.eq_ignore_ascii_case("subpixel");
+            appearance_theme_rows.push(
+                mac_setting_row(
+                    "文本抗锯齿",
+                    "灰度边缘干净无彩边；亚像素 (ClearType) 在低分屏上更锐利",
+                    h_flex()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(p.bg_surface)
+                        .child(mac_segment_btn(
+                            "set-aa-gray",
+                            "灰度",
+                            !is_subpixel,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(sm) = &mut this.settings_modal {
+                                    sm.text_rendering = "grayscale".into();
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(mac_segment_btn(
+                            "set-aa-subpixel",
+                            "亚像素",
+                            is_subpixel,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(sm) = &mut this.settings_modal {
+                                    sm.text_rendering = "subpixel".into();
+                                    cx.notify();
+                                }
+                            }),
+                        )),
                     p,
                 )
                 .into_any_element(),
@@ -1027,70 +1067,6 @@ impl XonApp {
                             if let Some(sm) = &mut this.settings_modal {
                                 sm.close_action = if *checked { "minimize" } else { "exit" }.into();
                                 cx.notify();
-                            }
-                        })),
-                    p,
-                )
-                .into_any_element(),
-            );
-        }
-        if row_launcher {
-            general_rows.push(
-                mac_setting_row(
-                    "全局快捷键唤醒启动器",
-                    "呼出悬浮搜索窗，内置计算器、翻译、JSON 工具与应用启动器",
-                    Switch::new("sw-launcher-enable")
-                        .checked(m.launcher_enabled)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(sm) = &mut this.settings_modal {
-                                sm.launcher_enabled = *checked;
-                                cx.notify();
-                            }
-                        })),
-                    p,
-                )
-                .into_any_element(),
-            );
-            general_rows.push(
-                mac_setting_row(
-                    "唤醒快捷键",
-                    "常用: Alt+Space / Ctrl+Space / Alt+X / Ctrl+Shift+Space",
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(140.))
-                                .child(Input::new(&m.launcher_hotkey_input).small()),
-                        )
-                        .child(
-                            Button::new("set-open-launcher")
-                                .xsmall()
-                                .secondary()
-                                .label("立即呼出")
-                                .on_click(cx.listener(|this, _, _, _cx| {
-                                    this.toggle_launcher();
-                                })),
-                        ),
-                    p,
-                )
-                .into_any_element(),
-            );
-            let plug_dir = xon_core::plugin_host::plugins_dir();
-            let plug_dir_display = plug_dir.to_string_lossy().to_string();
-            let plug_dir_for_click = plug_dir_display.clone();
-            general_rows.push(
-                mac_setting_row(
-                    "外部分仓插件目录",
-                    &plug_dir_display,
-                    Button::new("set-open-plugins-dir")
-                        .xsmall()
-                        .secondary()
-                        .label("打开目录")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let _ = std::fs::create_dir_all(&plug_dir);
-                            if let Err(e) = xon_core::process::open_dir_in_explorer(&plug_dir_for_click) {
-                                this.notify_err(e, Some(window), cx);
                             }
                         })),
                     p,

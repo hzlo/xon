@@ -46,12 +46,8 @@ fn default_close_action() -> String {
     "minimize".into()
 }
 
-fn default_launcher_hotkey() -> String {
-    "Alt+Space".into()
-}
-
-fn default_true_setting() -> bool {
-    true
+fn default_text_rendering() -> String {
+    "grayscale".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,12 +67,8 @@ pub struct AppSettings {
     pub ui_font_size: u32,
     #[serde(default = "default_close_action")]
     pub close_action: String,
-    #[serde(default = "default_true_setting")]
-    pub launcher_enabled: bool,
-    #[serde(default = "default_launcher_hotkey")]
-    pub launcher_hotkey: String,
-    #[serde(default)]
-    pub translate: crate::translate::TranslateConfig,
+    #[serde(default = "default_text_rendering")]
+    pub text_rendering: String,
 }
 
 impl Default for AppSettings {
@@ -89,9 +81,7 @@ impl Default for AppSettings {
             log_font_size: default_log_size(),
             ui_font_size: default_ui_size(),
             close_action: default_close_action(),
-            launcher_enabled: true,
-            launcher_hotkey: default_launcher_hotkey(),
-            translate: crate::translate::TranslateConfig::default(),
+            text_rendering: default_text_rendering(),
         }
     }
 }
