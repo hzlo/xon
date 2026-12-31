@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="xon-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272D38"/>
+      <stop offset="100%" stop-color="#141820"/>
+    </linearGradient>
+    <linearGradient id="xon-gloss" x1="32" y1="4" x2="32" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="xon-accent" x1="20" y1="18" x2="46" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6CC4FF"/>
+      <stop offset="100%" stop-color="#2E8BFF"/>
+    </linearGradient>
+    <linearGradient id="xon-pulse" x1="42" y1="24" x2="52" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AF0B8"/>
+      <stop offset="100%" stop-color="#2FD383"/>
+    </linearGradient>
+  </defs>
+  <!-- iOS 风格大圆角柔和底壳 -->
+  <rect x="4" y="4" width="56" height="56" rx="17" fill="url(#xon-bg)"/>
+  <rect x="4" y="4" width="56" height="28" rx="17" fill="url(#xon-gloss)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="16.25" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+  <!-- 柔和圆头终端折角 + X 骨架 -->
+  <path d="M17.5 20.5L28.8 32L17.5 43.5" stroke="#F0F4FA" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M39.5 20.5L28.8 32L39.5 43.5" stroke="url(#xon-accent)" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 执行激活圆点 -->
+  <circle cx="47.8" cy="32" r="4.5" fill="url(#xon-pulse)"/>
+</svg>

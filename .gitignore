@@ -1,0 +1,8 @@
+/target
+/dist
+*.tmp
+*.log
+data.json
+mcp-policy.json
+/backups
+/logs
